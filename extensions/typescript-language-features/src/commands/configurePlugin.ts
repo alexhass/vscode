@@ -3,8 +3,8 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Command } from '../utils/commandManager';
-import { PluginManager } from '../utils/plugins';
+import { PluginManager } from '../tsServer/plugins';
+import { Command } from './commandManager';
 
 export class ConfigurePluginCommand implements Command {
 	public readonly id = '_typescript.configurePlugin';
@@ -13,7 +13,7 @@ export class ConfigurePluginCommand implements Command {
 		private readonly pluginManager: PluginManager,
 	) { }
 
-	public execute(pluginId: string, configuration: any) {
+	public execute(pluginId: string, configuration: unknown) {
 		this.pluginManager.setConfiguration(pluginId, configuration);
 	}
 }

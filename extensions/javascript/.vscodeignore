@@ -1,4 +1,6 @@
 test/**
 src/**/*.ts
-tsconfig.json
-OSSREADME.json
+syntaxes/Readme.md
+tsconfig*.json
+**/*.tsbuildinfo
+cgmanifest.json

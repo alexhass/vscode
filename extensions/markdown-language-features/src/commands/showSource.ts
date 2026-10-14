@@ -5,19 +5,25 @@
 
 import * as vscode from 'vscode';
 import { Command } from '../commandManager';
-import { MarkdownPreviewManager } from '../features/previewManager';
+import { MarkdownPreviewManager } from '../preview/previewManager';
 
 export class ShowSourceCommand implements Command {
 	public readonly id = 'markdown.showSource';
 
+	readonly #previewManager: MarkdownPreviewManager;
+
 	public constructor(
-		private readonly previewManager: MarkdownPreviewManager
-	) { }
+		previewManager: MarkdownPreviewManager
+	) {
+		this.#previewManager = previewManager;
+	}
 
 	public execute() {
-		if (this.previewManager.activePreviewResource) {
-			return vscode.workspace.openTextDocument(this.previewManager.activePreviewResource)
-				.then(document => vscode.window.showTextDocument(document));
+		const { activePreviewResource, activePreviewResourceColumn } = this.#previewManager;
+		if (activePreviewResource && activePreviewResourceColumn) {
+			return vscode.workspace.openTextDocument(activePreviewResource).then(document => {
+				return vscode.window.showTextDocument(document, activePreviewResourceColumn);
+			});
 		}
 		return undefined;
 	}

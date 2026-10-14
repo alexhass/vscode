@@ -3,90 +3,106 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import 'vs/css!./selectBoxCustom';
+import { localize } from '../../../../nls.js';
+import * as arrays from '../../../common/arrays.js';
+import { Emitter, Event } from '../../../common/event.js';
+import { KeyCode, KeyCodeUtils } from '../../../common/keyCodes.js';
+import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../common/lifecycle.js';
+import { isMacintosh } from '../../../common/platform.js';
+import { ScrollbarVisibility } from '../../../common/scrollable.js';
+import * as cssJs from '../../cssValue.js';
+import * as dom from '../../dom.js';
+import * as domStylesheetsJs from '../../domStylesheets.js';
+import { DomEmitter } from '../../event.js';
+import { StandardKeyboardEvent } from '../../keyboardEvent.js';
+import { IRenderedMarkdown, MarkdownActionHandler, renderMarkdown } from '../../markdownRenderer.js';
+import { HoverPosition } from '../hover/hoverWidget.js';
+import { AnchorPosition, IContextViewProvider } from '../contextview/contextview.js';
+import type { IHoverWidget, IManagedHover } from '../hover/hover.js';
+import { getBaseLayerHoverDelegate } from '../hover/hoverDelegate2.js';
+import { getDefaultHoverDelegate } from '../hover/hoverDelegateFactory.js';
+import { IListEvent, IListRenderer, IListVirtualDelegate } from '../list/list.js';
+import { List } from '../list/listWidget.js';
+import { ISelectBoxDelegate, ISelectBoxOptions, ISelectBoxStyles, ISelectData, ISelectOptionItem } from './selectBox.js';
+import './selectBoxCustom.css';
 
-import { IDisposable, dispose } from 'vs/base/common/lifecycle';
-import { Event, Emitter, chain } from 'vs/base/common/event';
-import { KeyCode, KeyCodeUtils } from 'vs/base/common/keyCodes';
-import { StandardKeyboardEvent } from 'vs/base/browser/keyboardEvent';
-import * as dom from 'vs/base/browser/dom';
-import * as arrays from 'vs/base/common/arrays';
-import { IContextViewProvider, AnchorPosition } from 'vs/base/browser/ui/contextview/contextview';
-import { List } from 'vs/base/browser/ui/list/listWidget';
-import { IListVirtualDelegate, IListRenderer, IListEvent } from 'vs/base/browser/ui/list/list';
-import { domEvent } from 'vs/base/browser/event';
-import { ScrollbarVisibility } from 'vs/base/common/scrollable';
-import { ISelectBoxDelegate, ISelectBoxOptions, ISelectBoxStyles, ISelectData } from 'vs/base/browser/ui/selectBox/selectBox';
-import { isMacintosh } from 'vs/base/common/platform';
-import { renderMarkdown } from 'vs/base/browser/htmlContentRenderer';
 
 const $ = dom.$;
 
 const SELECT_OPTION_ENTRY_TEMPLATE_ID = 'selectOption.entry.template';
-
-export interface ISelectOptionItem {
-	optionText: string;
-	optionDescriptionText?: string;
-	optionDisabled: boolean;
-}
+const SELECT_OPTION_HEIGHT = 22;
 
 interface ISelectListTemplateData {
 	root: HTMLElement;
-	optionText: HTMLElement;
-	optionDescriptionText: HTMLElement;
-	disposables: IDisposable[];
+	text: HTMLElement;
+	detail: HTMLElement;
+	decoratorRight: HTMLElement;
+	element?: ISelectOptionItem;
 }
 
 class SelectListRenderer implements IListRenderer<ISelectOptionItem, ISelectListTemplateData> {
 
+	private readonly elements = new Map<ISelectOptionItem, HTMLElement>();
+
 	get templateId(): string { return SELECT_OPTION_ENTRY_TEMPLATE_ID; }
 
-	constructor() { }
-
-	renderTemplate(container: HTMLElement): any {
-		const data = <ISelectListTemplateData>Object.create(null);
-		data.disposables = [];
+	renderTemplate(container: HTMLElement): ISelectListTemplateData {
+		const data: ISelectListTemplateData = Object.create(null);
 		data.root = container;
-		data.optionText = dom.append(container, $('.option-text'));
-		data.optionDescriptionText = dom.append(container, $('.option-text-description'));
-		dom.addClass(data.optionDescriptionText, 'visually-hidden');
+		data.text = dom.append(container, $('.option-text'));
+		data.detail = dom.append(container, $('.option-detail'));
+		data.decoratorRight = dom.append(container, $('.option-decorator-right'));
 
 		return data;
 	}
 
 	renderElement(element: ISelectOptionItem, index: number, templateData: ISelectListTemplateData): void {
-		const data = <ISelectListTemplateData>templateData;
-		const optionText = (<ISelectOptionItem>element).optionText;
-		const optionDisabled = (<ISelectOptionItem>element).optionDisabled;
-
-		data.optionText.textContent = optionText;
-
-		if (typeof element.optionDescriptionText === 'string') {
-			const optionDescriptionId = (optionText.replace(/ /g, '_').toLowerCase() + '_description_' + data.root.id);
-			data.optionText.setAttribute('aria-describedby', optionDescriptionId);
-			data.optionDescriptionText.id = optionDescriptionId;
-			data.optionDescriptionText.innerText = element.optionDescriptionText;
+		const data: ISelectListTemplateData = templateData;
+		if (data.element) {
+			this.elements.delete(data.element);
 		}
+		data.element = element;
+		this.elements.set(element, data.root);
+
+		const text = element.text;
+		const detail = element.detail;
+		const decoratorRight = element.decoratorRight;
+
+		const isDisabled = element.isDisabled;
+
+		data.text.textContent = text;
+		data.detail.textContent = !!detail ? detail : '';
+		data.decoratorRight.textContent = !!decoratorRight ? decoratorRight : '';
 
 		// pseudo-select disabled option
-		if (optionDisabled) {
-			dom.addClass((<HTMLElement>data.root), 'option-disabled');
+		if (isDisabled) {
+			data.root.classList.add('option-disabled');
 		} else {
 			// Make sure we do class removal from prior template rendering
-			dom.removeClass((<HTMLElement>data.root), 'option-disabled');
+			data.root.classList.remove('option-disabled');
 		}
-	}
 
-	disposeElement(): void {
-		// noop
+		// Separator option - show a CSS border instead of text characters
+		if (element.isSeparator) {
+			data.root.classList.add('option-separator');
+			data.root.classList.add('option-disabled');
+		} else {
+			data.root.classList.remove('option-separator');
+		}
 	}
 
 	disposeTemplate(templateData: ISelectListTemplateData): void {
-		templateData.disposables = dispose(templateData.disposables);
+		if (templateData.element) {
+			this.elements.delete(templateData.element);
+		}
+	}
+
+	getElement(element: ISelectOptionItem): HTMLElement | undefined {
+		return this.elements.get(element);
 	}
 }
 
-export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<ISelectOptionItem> {
+export class SelectBoxList extends Disposable implements ISelectBoxDelegate, IListVirtualDelegate<ISelectOptionItem> {
 
 	private static readonly DEFAULT_DROPDOWN_MINIMUM_BOTTOM_MARGIN = 32;
 	private static readonly DEFAULT_DROPDOWN_MINIMUM_TOP_MARGIN = 2;
@@ -95,31 +111,37 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 	private _isVisible: boolean;
 	private selectBoxOptions: ISelectBoxOptions;
 	private selectElement: HTMLSelectElement;
-	private options: string[];
+	private container?: HTMLElement;
+	private options: ISelectOptionItem[] = [];
 	private selected: number;
-	private disabledOptionIndex: number;
 	private readonly _onDidSelect: Emitter<ISelectData>;
-	private toDispose: IDisposable[];
-	private styles: ISelectBoxStyles;
-	private listRenderer: SelectListRenderer;
-	private contextViewProvider: IContextViewProvider;
-	private selectDropDownContainer: HTMLElement;
-	private styleElement: HTMLStyleElement;
-	private selectList: List<ISelectOptionItem>;
-	private selectDropDownListContainer: HTMLElement;
-	private widthControlElement: HTMLElement;
-	private _currentSelection: number;
-	private _dropDownPosition: AnchorPosition;
-	private detailsProvider: (index: number) => { details: string, isMarkdown: boolean };
-	private selectionDetailsPane: HTMLElement;
+	private readonly styles: ISelectBoxStyles;
+	private listRenderer!: SelectListRenderer;
+	private contextViewProvider!: IContextViewProvider;
+	private selectDropDownContainer!: HTMLElement;
+	private styleElement!: HTMLStyleElement;
+	private selectList!: List<ISelectOptionItem>;
+	private selectDropDownListContainer!: HTMLElement;
+	private widthControlElement!: HTMLElement;
+	private listOptionIndexes: number[] = [];
+	private _currentSelection = 0;
+	private _dropDownPosition!: AnchorPosition;
+	private _hasDetails: boolean = false;
+	private selectionDetailsPane!: HTMLElement;
+	private readonly _selectionDetailsDisposables = this._register(new DisposableStore());
+	private readonly _optionDescriptionHover = this._register(new MutableDisposable<IHoverWidget>());
 	private _skipLayout: boolean = false;
+	private _cachedMaxDetailsHeight?: number;
+	private _hover?: IManagedHover;
 
 	private _sticky: boolean = false; // for dev purposes only
 
-	constructor(options: string[], selected: number, contextViewProvider: IContextViewProvider, styles: ISelectBoxStyles, selectBoxOptions?: ISelectBoxOptions) {
+	constructor(options: ISelectOptionItem[], selected: number, contextViewProvider: IContextViewProvider, styles: ISelectBoxStyles, selectBoxOptions?: ISelectBoxOptions) {
 
-		this.toDispose = [];
+		super();
 		this._isVisible = false;
+		this.styles = styles;
+
 		this.selectBoxOptions = selectBoxOptions || Object.create(null);
 
 		if (typeof this.selectBoxOptions.minBottomMargin !== 'number') {
@@ -129,24 +151,18 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		}
 
 		this.selectElement = document.createElement('select');
-
-		// Workaround for Electron 2.x
-		// Native select should not require explicit role attribute, however, Electron 2.x
-		// incorrectly exposes select as menuItem which interferes with labeling and results
-		// in the unlabeled not been read.  Electron 3 appears to fix.
-		this.selectElement.setAttribute('role', 'combobox');
-
-		// Use custom CSS vars for padding calculation
-		this.selectElement.className = 'monaco-select-box monaco-select-box-dropdown-padding';
+		this.selectElement.className = 'monaco-select-box';
 
 		if (typeof this.selectBoxOptions.ariaLabel === 'string') {
 			this.selectElement.setAttribute('aria-label', this.selectBoxOptions.ariaLabel);
 		}
 
-		this._onDidSelect = new Emitter<ISelectData>();
-		this.toDispose.push(this._onDidSelect);
+		if (typeof this.selectBoxOptions.ariaDescription === 'string') {
+			this.selectElement.setAttribute('aria-description', this.selectBoxOptions.ariaDescription);
+		}
 
-		this.styles = styles;
+		this._onDidSelect = new Emitter<ISelectData>();
+		this._register(this._onDidSelect);
 
 		this.registerListeners();
 		this.constructSelectDropDown(contextViewProvider);
@@ -157,12 +173,22 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 			this.setOptions(options, selected);
 		}
 
+		this.initStyleSheet();
+
+	}
+
+	private setTitle(title: string): void {
+		if (!this._hover && title) {
+			this._hover = this._register(getBaseLayerHoverDelegate().setupManagedHover(getDefaultHoverDelegate('mouse'), this.selectElement, title));
+		} else if (this._hover) {
+			this._hover.update(title);
+		}
 	}
 
 	// IDelegate - List renderer
 
-	getHeight(): number {
-		return 18;
+	getHeight(_element: ISelectOptionItem): number {
+		return SELECT_OPTION_HEIGHT;
 	}
 
 	getTemplateId(): string {
@@ -174,15 +200,13 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		// SetUp ContextView container to hold select Dropdown
 		this.contextViewProvider = contextViewProvider;
 		this.selectDropDownContainer = dom.$('.monaco-select-box-dropdown-container');
-		// Use custom CSS vars for padding calculation (shared with parent select)
-		dom.addClass(this.selectDropDownContainer, 'monaco-select-box-dropdown-padding');
 
 		// Setup container for select option details
 		this.selectionDetailsPane = dom.append(this.selectDropDownContainer, $('.select-box-details-pane'));
 
 		// Create span flex box item/div we can measure and control
-		let widthControlOuterDiv = dom.append(this.selectDropDownContainer, $('.select-box-dropdown-container-width-control'));
-		let widthControlInnerDiv = dom.append(widthControlOuterDiv, $('.width-control-div'));
+		const widthControlOuterDiv = dom.append(this.selectDropDownContainer, $('.select-box-dropdown-container-width-control'));
+		const widthControlInnerDiv = dom.append(widthControlOuterDiv, $('.width-control-div'));
 		this.widthControlElement = document.createElement('span');
 		this.widthControlElement.className = 'option-text-width-control';
 		dom.append(widthControlInnerDiv, this.widthControlElement);
@@ -191,41 +215,67 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		this._dropDownPosition = AnchorPosition.BELOW;
 
 		// Inline stylesheet for themes
-		this.styleElement = dom.createStyleSheet(this.selectDropDownContainer);
+		this.styleElement = domStylesheetsJs.createStyleSheet(this.selectDropDownContainer);
+
+		// Prevent dragging of dropdown #114329
+		this.selectDropDownContainer.setAttribute('draggable', 'true');
+		this._register(dom.addDisposableListener(this.selectDropDownContainer, dom.EventType.DRAG_START, (e) => {
+			dom.EventHelper.stop(e, true);
+		}));
 	}
 
 	private registerListeners() {
 
 		// Parent native select keyboard listeners
 
-		this.toDispose.push(dom.addStandardDisposableListener(this.selectElement, 'change', (e) => {
+		this._register(dom.addStandardDisposableListener(this.selectElement, 'change', (e) => {
 			this.selected = e.target.selectedIndex;
 			this._onDidSelect.fire({
 				index: e.target.selectedIndex,
 				selected: e.target.value
 			});
+			if (!!this.options[this.selected] && !!this.options[this.selected].text) {
+				this.setTitle(this.options[this.selected].text);
+			}
 		}));
 
 		// Have to implement both keyboard and mouse controllers to handle disabled options
 		// Intercept mouse events to override normal select actions on parents
 
-		this.toDispose.push(dom.addDisposableListener(this.selectElement, dom.EventType.CLICK, (e) => {
+		this._register(dom.addDisposableListener(this.selectElement, dom.EventType.CLICK, (e) => {
 			dom.EventHelper.stop(e);
 
 			if (this._isVisible) {
-				this.hideSelectDropDown(true);
+				this.cancelSelectDropDown(true);
 			} else {
 				this.showSelectDropDown();
 			}
 		}));
 
-		this.toDispose.push(dom.addDisposableListener(this.selectElement, dom.EventType.MOUSE_DOWN, (e) => {
+		this._register(dom.addDisposableListener(this.selectElement, dom.EventType.MOUSE_DOWN, (e) => {
 			dom.EventHelper.stop(e);
+		}));
+
+		// Intercept touch events
+		// The following implementation is slightly different from the mouse event handlers above.
+		// Use the following helper variable, otherwise the list flickers.
+		let listIsVisibleOnTouchStart: boolean;
+		this._register(dom.addDisposableListener(this.selectElement, 'touchstart', (e) => {
+			listIsVisibleOnTouchStart = this._isVisible;
+		}));
+		this._register(dom.addDisposableListener(this.selectElement, 'touchend', (e) => {
+			dom.EventHelper.stop(e);
+
+			if (listIsVisibleOnTouchStart) {
+				this.cancelSelectDropDown(true);
+			} else {
+				this.showSelectDropDown();
+			}
 		}));
 
 		// Intercept keyboard handling
 
-		this.toDispose.push(dom.addDisposableListener(this.selectElement, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
+		this._register(dom.addDisposableListener(this.selectElement, dom.EventType.KEY_DOWN, (e: KeyboardEvent) => {
 			const event = new StandardKeyboardEvent(e);
 			let showDropDown = false;
 
@@ -242,7 +292,7 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 			if (showDropDown) {
 				this.showSelectDropDown();
-				dom.EventHelper.stop(e);
+				dom.EventHelper.stop(e, true);
 			}
 		}));
 	}
@@ -251,19 +301,19 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		return this._onDidSelect.event;
 	}
 
-	public setOptions(options: string[], selected?: number, disabled?: number): void {
-		if (!this.options || !arrays.equals(this.options, options)) {
+	public setOptions(options: ISelectOptionItem[], selected?: number): void {
+		if (!arrays.equals(this.options, options)) {
 			this.options = options;
 			this.selectElement.options.length = 0;
+			this._hasDetails = false;
+			this._cachedMaxDetailsHeight = undefined;
 
-			let i = 0;
-			this.options.forEach((option) => {
-				this.selectElement.add(this.createOption(option, i, disabled === i++));
+			this.options.forEach((option, index) => {
+				this.selectElement.add(this.createOption(option.text, index, option.isDisabled));
+				if (typeof option.description === 'string' && !this.selectBoxOptions.showOptionDescriptionHovers) {
+					this._hasDetails = true;
+				}
 			});
-
-			if (disabled !== undefined) {
-				this.disabledOptionIndex = disabled;
-			}
 		}
 
 		if (selected !== undefined) {
@@ -273,24 +323,36 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		}
 	}
 
+	public setEnabled(enable: boolean): void {
+		this.selectElement.disabled = !enable;
+	}
 
 	private setOptionsList() {
 
 		// Mirror options in drop-down
 		// Populate select list for non-native select mode
-		if (this.selectList && !!this.options) {
-			let listEntries: ISelectOptionItem[];
-			listEntries = [];
-
-			for (let index = 0; index < this.options.length; index++) {
-				const element = this.options[index];
-				let optionDisabled: boolean;
-				index === this.disabledOptionIndex ? optionDisabled = true : optionDisabled = false;
-				const optionDescription = this.detailsProvider ? this.detailsProvider(index) : { details: null, isMarkdown: false };
-
-				listEntries.push({ optionText: element, optionDisabled: optionDisabled, optionDescriptionText: optionDescription.details });
+		this.listOptionIndexes = [];
+		for (let index = 0; index < this.options.length; index++) {
+			if (!this.selectBoxOptions.hideDisabledOptions || !this.options[index].isDisabled) {
+				this.listOptionIndexes.push(index);
 			}
-			this.selectList.splice(0, this.selectList.length, listEntries);
+		}
+		this.selectList?.splice(0, this.selectList.length, this.listOptionIndexes.map(index => this.options[index]));
+	}
+
+	private getListIndex(optionIndex: number): number {
+		return this.listOptionIndexes.indexOf(optionIndex);
+	}
+
+	private getOptionIndex(listIndex: number): number {
+		return this.listOptionIndexes[listIndex];
+	}
+
+	private focusOption(optionIndex: number): void {
+		const listIndex = this.getListIndex(optionIndex);
+		if (listIndex >= 0) {
+			this.selectList.reveal(listIndex);
+			this.selectList.setFocus([listIndex]);
 		}
 	}
 
@@ -307,6 +369,9 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		}
 
 		this.selectElement.selectedIndex = this.selected;
+		if (!!this.options[this.selected] && !!this.options[this.selected].text) {
+			this.setTitle(this.options[this.selected].text);
+		}
 	}
 
 	public setAriaLabel(label: string): void {
@@ -314,33 +379,34 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		this.selectElement.setAttribute('aria-label', this.selectBoxOptions.ariaLabel);
 	}
 
-	public setDetailsProvider(provider: (index: number) => { details: string, isMarkdown: boolean }): void {
-		this.detailsProvider = provider;
-	}
-
 	public focus(): void {
 		if (this.selectElement) {
+			this.selectElement.tabIndex = 0;
 			this.selectElement.focus();
 		}
 	}
 
 	public blur(): void {
 		if (this.selectElement) {
+			this.selectElement.tabIndex = -1;
 			this.selectElement.blur();
 		}
 	}
 
-	public render(container: HTMLElement): void {
-		dom.addClass(container, 'select-container');
-		container.appendChild(this.selectElement);
-		this.applyStyles();
+	public setFocusable(focusable: boolean): void {
+		this.selectElement.tabIndex = focusable ? 0 : -1;
 	}
 
-	public style(styles: ISelectBoxStyles): void {
+	public render(container: HTMLElement): void {
+		this.container = container;
+		container.classList.add('select-container');
+		container.appendChild(this.selectElement);
+		this.styleSelectElement();
+	}
+
+	private initStyleSheet(): void {
 
 		const content: string[] = [];
-
-		this.styles = styles;
 
 		// Style non-native select mode
 
@@ -349,10 +415,14 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		}
 
 		if (this.styles.listFocusForeground) {
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.focused:not(:hover) { color: ${this.styles.listFocusForeground} !important; }`);
+			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.focused { color: ${this.styles.listFocusForeground} !important; }`);
 		}
 
-		if (!this.styles.selectBorder.equals(this.styles.selectBackground)) {
+		if (this.styles.decoratorRightForeground) {
+			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:not(.focused) .option-decorator-right { color: ${this.styles.decoratorRightForeground}; }`);
+		}
+
+		if (this.styles.selectBackground && this.styles.selectBorder && this.styles.selectBorder !== this.styles.selectBackground) {
 			content.push(`.monaco-select-box-dropdown-container { border: 1px solid ${this.styles.selectBorder} } `);
 			content.push(`.monaco-select-box-dropdown-container > .select-box-details-pane.border-top { border-top: 1px solid ${this.styles.selectBorder} } `);
 			content.push(`.monaco-select-box-dropdown-container > .select-box-details-pane.border-bottom { border-bottom: 1px solid ${this.styles.selectBorder} } `);
@@ -365,76 +435,56 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 		// Hover foreground - ignore for disabled options
 		if (this.styles.listHoverForeground) {
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:hover { color: ${this.styles.listHoverForeground} !important; }`);
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.option-disabled:hover { background-color: ${this.styles.listActiveSelectionForeground} !important; }`);
+			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:not(.option-disabled):not(.focused):hover { color: ${this.styles.listHoverForeground} !important; }`);
 		}
 
 		// Hover background - ignore for disabled options
 		if (this.styles.listHoverBackground) {
 			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:not(.option-disabled):not(.focused):hover { background-color: ${this.styles.listHoverBackground} !important; }`);
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.option-disabled:hover { background-color: ${this.styles.selectBackground} !important; }`);
 		}
 
-		// Match quickOpen outline styles - ignore for disabled options
+		// Match action widget outline styles - ignore for disabled options
 		if (this.styles.listFocusOutline) {
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.focused { outline: 1.6px dotted ${this.styles.listFocusOutline} !important; outline-offset: -1.6px !important; }`);
-
+			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.focused { outline: 1px solid ${this.styles.listFocusOutline} !important; outline-offset: -1px !important; }`);
 		}
 
 		if (this.styles.listHoverOutline) {
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:hover:not(.focused) { outline: 1.6px dashed ${this.styles.listHoverOutline} !important; outline-offset: -1.6px !important; }`);
-			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.option-disabled:hover { outline: none !important; }`);
+			content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row:not(.option-disabled):not(.focused):hover { outline: 1px solid ${this.styles.listHoverOutline} !important; outline-offset: -1px !important; }`);
 		}
 
-		this.styleElement.innerHTML = content.join('\n');
+		// Clear list styles on focus and on hover for disabled options
+		content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.option-disabled.focused { background-color: transparent !important; color: inherit !important; outline: none !important; }`);
+		content.push(`.monaco-select-box-dropdown-container > .select-box-dropdown-list-container .monaco-list .monaco-list-row.option-disabled:hover { background-color: transparent !important; color: inherit !important; outline: none !important; }`);
 
-		this.applyStyles();
+		this.styleElement.textContent = content.join('\n');
 	}
 
-	public applyStyles(): void {
+	private styleSelectElement(): void {
+		const background = this.styles.selectBackground ?? '';
+		const foreground = this.styles.selectForeground ?? '';
+		const border = this.styles.selectBorder ?? '';
 
-		// Style parent select
-
-		let background = null;
-
-		if (this.selectElement) {
-			background = this.styles.selectBackground ? this.styles.selectBackground.toString() : null;
-			const foreground = this.styles.selectForeground ? this.styles.selectForeground.toString() : null;
-			const border = this.styles.selectBorder ? this.styles.selectBorder.toString() : null;
-
-			this.selectElement.style.backgroundColor = background;
-			this.selectElement.style.color = foreground;
-			this.selectElement.style.borderColor = border;
-		}
-
-		// Style drop down select list (non-native mode only)
-
-		if (this.selectList) {
-			this.styleList();
-		}
+		this.selectElement.style.backgroundColor = background;
+		this.selectElement.style.color = foreground;
+		this.selectElement.style.borderColor = border;
 	}
 
 	private styleList() {
+		const background = this.styles.selectBackground ?? '';
 
-		if (this.selectList) {
-			let background = null;
-			background = this.styles.selectBackground ? this.styles.selectBackground.toString() : null;
-			this.selectList.style({});
+		const listBackground = cssJs.asCssValueWithDefault(this.styles.selectListBackground, background);
+		this.selectDropDownContainer.style.backgroundColor = listBackground;
+		this.selectDropDownListContainer.style.backgroundColor = listBackground;
+		this.selectionDetailsPane.style.backgroundColor = listBackground;
 
-			let listBackground = this.styles.selectListBackground ? this.styles.selectListBackground.toString() : background;
-			this.selectDropDownListContainer.style.backgroundColor = listBackground;
-			this.selectionDetailsPane.style.backgroundColor = listBackground;
-			const optionsBorder = this.styles.focusBorder ? this.styles.focusBorder.toString() : null;
-			this.selectDropDownContainer.style.outlineColor = optionsBorder;
-			this.selectDropDownContainer.style.outlineOffset = '-1px';
-		}
+		this.selectList.style(this.styles);
 	}
 
 	private createOption(value: string, index: number, disabled?: boolean): HTMLOptionElement {
-		let option = document.createElement('option');
+		const option = document.createElement('option');
 		option.value = value;
 		option.text = value;
-		option.disabled = disabled;
+		option.disabled = !!disabled;
 
 		return option;
 	}
@@ -442,6 +492,7 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 	// ContextView dropdown methods
 
 	private showSelectDropDown() {
+		this.selectionDetailsPane.textContent = '';
 
 		if (!this.contextViewProvider || this._isVisible) {
 			return;
@@ -450,8 +501,7 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		// Lazily create and populate list only at open, moved from constructor
 		this.createSelectList(this.selectDropDownContainer);
 		this.setOptionsList();
-
-		this.cloneElementFont(this.selectElement, this.selectDropDownContainer);
+		this._currentSelection = this.selected;
 
 		// This allows us to flip the position based on measurement
 		// Set drop-down position above/below from required height and margins
@@ -464,11 +514,11 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 				this.layoutSelectDropDown();
 			},
 			onHide: () => {
-				dom.toggleClass(this.selectDropDownContainer, 'visible', false);
-				dom.toggleClass(this.selectElement, 'synthetic-focus', false);
+				this.selectDropDownContainer.classList.remove('visible');
 			},
-			anchorPosition: this._dropDownPosition
-		});
+			anchorPosition: this._dropDownPosition,
+			layer: this.selectBoxOptions.contextViewLayer,
+		}, this.selectBoxOptions.optionsAsChildren ? this.container : undefined);
 
 		// Hide so we can relay out
 		this._isVisible = true;
@@ -479,15 +529,18 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 			render: (container: HTMLElement) => this.renderSelectDropDown(container),
 			layout: () => this.layoutSelectDropDown(),
 			onHide: () => {
-				dom.toggleClass(this.selectDropDownContainer, 'visible', false);
-				dom.toggleClass(this.selectElement, 'synthetic-focus', false);
+				this.selectDropDownContainer.classList.remove('visible');
 			},
-			anchorPosition: this._dropDownPosition
-		});
+			anchorPosition: this._dropDownPosition,
+			layer: this.selectBoxOptions.contextViewLayer,
+		}, this.selectBoxOptions.optionsAsChildren ? this.container : undefined);
 
-		// Track initial selection the case user escape, blur
-		this._currentSelection = this.selected;
 		this._isVisible = true;
+		this.selectElement.setAttribute('aria-expanded', 'true');
+		const focusedListIndex = this.selectList.getFocus()[0];
+		if (focusedListIndex !== undefined) {
+			this.showOptionDescriptionHover(focusedListIndex);
+		}
 	}
 
 	private hideSelectDropDown(focusSelect: boolean) {
@@ -496,6 +549,8 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		}
 
 		this._isVisible = false;
+		this._optionDescriptionHover.clear();
+		this.selectElement.setAttribute('aria-expanded', 'false');
 
 		if (focusSelect) {
 			this.selectElement.focus();
@@ -504,8 +559,19 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		this.contextViewProvider.hideContextView();
 	}
 
+	private cancelSelectDropDown(focusSelect: boolean): void {
+		this.select(this._currentSelection);
+		this.hideSelectDropDown(focusSelect);
+	}
+
 	private renderSelectDropDown(container: HTMLElement, preLayoutPosition?: boolean): IDisposable {
 		container.appendChild(this.selectDropDownContainer);
+
+		// Inherit font-size from the select button so the dropdown matches
+		const computedFontSize = dom.getWindow(this.selectElement).getComputedStyle(this.selectElement).fontSize;
+		if (computedFontSize) {
+			this.selectDropDownContainer.style.fontSize = computedFontSize;
+		}
 
 		// Pre-Layout allows us to change position
 		this.layoutSelectDropDown(preLayoutPosition);
@@ -513,59 +579,21 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		return {
 			dispose: () => {
 				// contextView will dispose itself if moving from one View to another
-				try {
-					container.removeChild(this.selectDropDownContainer); // remove to take out the CSS rules we add
-				}
-				catch (error) {
-					// Ignore, removed already by change of focus
-				}
+				this.selectDropDownContainer.remove(); // remove to take out the CSS rules we add
 			}
 		};
 	}
 
 	// Iterate over detailed descriptions, find max height
 	private measureMaxDetailsHeight(): number {
-
-		if (!this.detailsProvider) {
-			return 0;
-		}
-
 		let maxDetailsPaneHeight = 0;
-		let description = { details: '', isMarkdown: false };
-
-		this.options.forEach((option, index) => {
-
-			this.selectionDetailsPane.innerText = '';
-
-			description = this.detailsProvider ? this.detailsProvider(index) : { details: '', isMarkdown: false };
-			if (description.details) {
-				if (description.isMarkdown) {
-					this.selectionDetailsPane.appendChild(this.renderDescriptionMarkdown(description.details));
-				} else {
-					this.selectionDetailsPane.innerText = description.details;
-				}
-				this.selectionDetailsPane.style.display = 'block';
-			} else {
-				this.selectionDetailsPane.style.display = 'none';
-			}
+		this.options.forEach((_option, index) => {
+			this.updateDetail(index);
 
 			if (this.selectionDetailsPane.offsetHeight > maxDetailsPaneHeight) {
 				maxDetailsPaneHeight = this.selectionDetailsPane.offsetHeight;
 			}
 		});
-
-		// Reset description to selected
-		description = this.detailsProvider ? this.detailsProvider(this.selected) : { details: '', isMarkdown: false };
-		this.selectionDetailsPane.innerText = '';
-
-		if (description.details) {
-			if (description.isMarkdown) {
-				this.selectionDetailsPane.appendChild(this.renderDescriptionMarkdown(description.details));
-			} else {
-				this.selectionDetailsPane.innerText = description.details;
-			}
-			this.selectionDetailsPane.style.display = 'block';
-		}
 
 		return maxDetailsPaneHeight;
 	}
@@ -584,30 +612,33 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		if (this.selectList) {
 
 			// Make visible to enable measurements
-			dom.toggleClass(this.selectDropDownContainer, 'visible', true);
+			this.selectDropDownContainer.classList.add('visible');
 
+			const window = dom.getWindow(this.selectElement);
 			const selectPosition = dom.getDomNodePagePosition(this.selectElement);
-			const styles = getComputedStyle(this.selectElement);
-			const verticalPadding = parseFloat(styles.getPropertyValue('--dropdown-padding-top')) + parseFloat(styles.getPropertyValue('--dropdown-padding-bottom'));
-			const maxSelectDropDownHeightBelow = (window.innerHeight - selectPosition.top - selectPosition.height - this.selectBoxOptions.minBottomMargin);
+			const maxSelectDropDownHeightBelow = (window.innerHeight - selectPosition.top - selectPosition.height - (this.selectBoxOptions.minBottomMargin || 0));
 			const maxSelectDropDownHeightAbove = (selectPosition.top - SelectBoxList.DEFAULT_DROPDOWN_MINIMUM_TOP_MARGIN);
 
 			// Determine optimal width - min(longest option), opt(parent select, excluding margins), max(ContextView controlled)
 			const selectWidth = this.selectElement.offsetWidth;
 			const selectMinWidth = this.setWidthControlElement(this.widthControlElement);
-			const selectOptimalWidth = Math.max(selectMinWidth, Math.round(selectWidth)).toString() + 'px';
+			const selectOptimalWidth = `${Math.max(selectMinWidth, Math.round(selectWidth))}px`;
 
 			this.selectDropDownContainer.style.width = selectOptimalWidth;
 
-			// Get initial list height and determine space ab1you knowove and below
+			// Get initial list height and determine space above and below
+			this.selectList.getHTMLElement().style.height = '';
 			this.selectList.layout();
-			let listHeight = this.selectList.contentHeight;
+			let listHeight = Math.min(this.selectList.contentHeight, (this.selectBoxOptions.maxVisibleOptions ?? Infinity) * SELECT_OPTION_HEIGHT);
 
-			const maxDetailsPaneHeight = this.measureMaxDetailsHeight();
+			if (this._hasDetails && this._cachedMaxDetailsHeight === undefined) {
+				this._cachedMaxDetailsHeight = this.measureMaxDetailsHeight();
+			}
+			const maxDetailsPaneHeight = this._hasDetails ? this._cachedMaxDetailsHeight! : 0;
 
-			const minRequiredDropDownHeight = listHeight + verticalPadding + maxDetailsPaneHeight;
-			const maxVisibleOptionsBelow = ((Math.floor((maxSelectDropDownHeightBelow - verticalPadding - maxDetailsPaneHeight) / this.getHeight())));
-			const maxVisibleOptionsAbove = ((Math.floor((maxSelectDropDownHeightAbove - verticalPadding - maxDetailsPaneHeight) / this.getHeight())));
+			const minRequiredDropDownHeight = listHeight + maxDetailsPaneHeight;
+			const maxVisibleOptionsBelow = ((Math.floor((maxSelectDropDownHeightBelow - maxDetailsPaneHeight) / SELECT_OPTION_HEIGHT)));
+			const maxVisibleOptionsAbove = ((Math.floor((maxSelectDropDownHeightAbove - maxDetailsPaneHeight) / SELECT_OPTION_HEIGHT)));
 
 			// If we are only doing pre-layout check/adjust position only
 			// Calculate vertical space available, flip up if insufficient
@@ -626,30 +657,33 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 					return false;
 				}
 
-				// Determine if we have to flip up
+				// Fall back to the other side when the preferred side cannot show enough options.
 				// Always show complete list items - never more than Max available vertical height
-				if (maxVisibleOptionsBelow < SelectBoxList.DEFAULT_MINIMUM_VISIBLE_OPTIONS
-					&& maxVisibleOptionsAbove > maxVisibleOptionsBelow
-					&& this.options.length > maxVisibleOptionsBelow
-				) {
+				const preferAbove = this.selectBoxOptions.anchorPosition === AnchorPosition.ABOVE;
+				const preferredVisibleOptions = preferAbove ? maxVisibleOptionsAbove : maxVisibleOptionsBelow;
+				const otherVisibleOptions = preferAbove ? maxVisibleOptionsBelow : maxVisibleOptionsAbove;
+				const flip = preferredVisibleOptions < SelectBoxList.DEFAULT_MINIMUM_VISIBLE_OPTIONS
+					&& otherVisibleOptions > preferredVisibleOptions
+					&& Math.min(this.selectList.length, this.selectBoxOptions.maxVisibleOptions ?? Infinity) > preferredVisibleOptions;
+				if (preferAbove ? !flip : flip) {
 					this._dropDownPosition = AnchorPosition.ABOVE;
-					this.selectDropDownContainer.removeChild(this.selectDropDownListContainer);
-					this.selectDropDownContainer.removeChild(this.selectionDetailsPane);
+					this.selectDropDownListContainer.remove();
+					this.selectionDetailsPane.remove();
 					this.selectDropDownContainer.appendChild(this.selectionDetailsPane);
 					this.selectDropDownContainer.appendChild(this.selectDropDownListContainer);
 
-					dom.removeClass(this.selectionDetailsPane, 'border-top');
-					dom.addClass(this.selectionDetailsPane, 'border-bottom');
+					this.selectionDetailsPane.classList.remove('border-top');
+					this.selectionDetailsPane.classList.add('border-bottom');
 
 				} else {
 					this._dropDownPosition = AnchorPosition.BELOW;
-					this.selectDropDownContainer.removeChild(this.selectDropDownListContainer);
-					this.selectDropDownContainer.removeChild(this.selectionDetailsPane);
+					this.selectDropDownListContainer.remove();
+					this.selectionDetailsPane.remove();
 					this.selectDropDownContainer.appendChild(this.selectDropDownListContainer);
 					this.selectDropDownContainer.appendChild(this.selectionDetailsPane);
 
-					dom.removeClass(this.selectionDetailsPane, 'border-bottom');
-					dom.addClass(this.selectionDetailsPane, 'border-top');
+					this.selectionDetailsPane.classList.remove('border-bottom');
+					this.selectionDetailsPane.classList.add('border-top');
 				}
 				// Do full layout on showSelectDropDown only
 				return true;
@@ -677,37 +711,46 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 				// Adjust list height to max from select bottom to margin (default/minBottomMargin)
 				if (minRequiredDropDownHeight > maxSelectDropDownHeightBelow) {
-					listHeight = (maxVisibleOptionsBelow * this.getHeight());
+					listHeight = (maxVisibleOptionsBelow * SELECT_OPTION_HEIGHT);
 				}
 			} else {
 				if (minRequiredDropDownHeight > maxSelectDropDownHeightAbove) {
-					listHeight = (maxVisibleOptionsAbove * this.getHeight());
+					listHeight = (maxVisibleOptionsAbove * SELECT_OPTION_HEIGHT);
 				}
 			}
 
 			// Set adjusted list height and relayout
+			this.selectList.getHTMLElement().style.height = `${listHeight}px`;
 			this.selectList.layout(listHeight);
 			this.selectList.domFocus();
 
 			// Finally set focus on selected item
 			if (this.selectList.length > 0) {
-				this.selectList.setFocus([this.selected || 0]);
-				this.selectList.reveal(this.selectList.getFocus()[0] || 0);
+				let selectedListIndex = this.getListIndex(this.selected);
+				if (selectedListIndex < 0) {
+					selectedListIndex = 0;
+					this.selected = this.getOptionIndex(selectedListIndex);
+					this.select(this.selected);
+				}
+				this.selectList.reveal(selectedListIndex);
+				this.selectList.setFocus([selectedListIndex]);
 			}
 
-			if (this.detailsProvider) {
+			if (this._hasDetails) {
 				// Leave the selectDropDownContainer to size itself according to children (list + details) - #57447
-				this.selectList.getHTMLElement().style.height = (listHeight + verticalPadding) + 'px';
+				this.selectDropDownContainer.style.height = '';
 			} else {
-				this.selectDropDownContainer.style.height = (listHeight + verticalPadding) + 'px';
+				this.selectDropDownContainer.style.height = `${listHeight}px`;
+			}
+
+			if (this._hasDetails) {
+				this.updateDetail(this.selected);
+			} else {
+				this.selectionDetailsPane.style.display = 'none';
 			}
 
 			this.selectDropDownContainer.style.width = selectOptimalWidth;
-
-			// Maintain focus outline on parent select as well as list container - tabindex for focus
 			this.selectDropDownListContainer.setAttribute('tabindex', '0');
-			dom.toggleClass(this.selectElement, 'synthetic-focus', true);
-			dom.toggleClass(this.selectDropDownContainer, 'synthetic-focus', true);
 
 			return true;
 		} else {
@@ -718,27 +761,27 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 	private setWidthControlElement(container: HTMLElement): number {
 		let elementWidth = 0;
 
-		if (container && !!this.options) {
+		if (container) {
 			let longest = 0;
+			let longestLength = 0;
 
-			for (let index = 0; index < this.options.length; index++) {
-				if (this.options[index].length > this.options[longest].length) {
+			this.options.forEach((option, index) => {
+				const detailLength = !!option.detail ? option.detail.length : 0;
+				const rightDecoratorLength = !!option.decoratorRight ? option.decoratorRight.length : 0;
+
+				const len = option.text.length + detailLength + rightDecoratorLength;
+				if (len > longestLength) {
 					longest = index;
+					longestLength = len;
 				}
-			}
+			});
 
-			container.innerHTML = this.options[longest];
+
+			container.textContent = this.options[longest].text + (!!this.options[longest].decoratorRight ? `${this.options[longest].decoratorRight} ` : '');
 			elementWidth = dom.getTotalWidth(container);
 		}
 
 		return elementWidth;
-	}
-
-	private cloneElementFont(source: HTMLElement, target: HTMLElement) {
-		const fontSize = window.getComputedStyle(source, null).getPropertyValue('font-size');
-		const fontFamily = window.getComputedStyle(source, null).getPropertyValue('font-family');
-		target.style.fontFamily = fontFamily;
-		target.style.fontSize = fontSize;
 	}
 
 	private createSelectList(parent: HTMLElement): void {
@@ -753,43 +796,73 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 		this.listRenderer = new SelectListRenderer();
 
-		this.selectList = new List(this.selectDropDownListContainer, this, [this.listRenderer], {
-			ariaLabel: this.selectBoxOptions.ariaLabel,
+		this.selectList = this._register(new List('SelectBoxCustom', this.selectDropDownListContainer, this, [this.listRenderer], {
 			useShadows: false,
-			selectOnMouseDown: false,
 			verticalScrollMode: ScrollbarVisibility.Visible,
 			keyboardSupport: false,
-			mouseSupport: false
-		});
+			mouseSupport: false,
+			accessibilityProvider: {
+				getAriaLabel: element => {
+					if (element.isSeparator) {
+						return localize('selectBoxSeparator', "separator");
+					}
+
+					let label = element.text;
+					if (element.detail) {
+						label += `. ${element.detail}`;
+					}
+
+					if (element.decoratorRight) {
+						label += `. ${element.decoratorRight}`;
+					}
+
+					if (element.description) {
+						label += `. ${element.description}`;
+					}
+
+					return label;
+				},
+				getWidgetAriaLabel: () => localize({ key: 'selectBox', comment: ['Behave like native select dropdown element.'] }, "Select Box"),
+				getRole: () => isMacintosh ? '' : 'option',
+				getWidgetRole: () => 'listbox'
+			}
+		}));
+		if (this.selectBoxOptions.ariaLabel) {
+			this.selectList.ariaLabel = this.selectBoxOptions.ariaLabel;
+		}
 
 		// SetUp list keyboard controller - control navigation, disabled items, focus
-		const onSelectDropDownKeyDown = chain(domEvent(this.selectDropDownListContainer, 'keydown'))
-			.filter(() => this.selectList.length > 0)
-			.map(e => new StandardKeyboardEvent(e));
-
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.Enter).on(e => this.onEnter(e), this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.Escape).on(e => this.onEscape(e), this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.UpArrow).on(this.onUpArrow, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.DownArrow).on(this.onDownArrow, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.PageDown).on(this.onPageDown, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.PageUp).on(this.onPageUp, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.Home).on(this.onHome, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => e.keyCode === KeyCode.End).on(this.onEnd, this, this.toDispose);
-		onSelectDropDownKeyDown.filter(e => (e.keyCode >= KeyCode.KEY_0 && e.keyCode <= KeyCode.KEY_Z) || (e.keyCode >= KeyCode.US_SEMICOLON && e.keyCode <= KeyCode.NUMPAD_DIVIDE)).on(this.onCharacter, this, this.toDispose);
-
-		// SetUp list mouse controller - control navigation, disabled items, focus
-
-		chain(domEvent(this.selectList.getHTMLElement(), 'mouseup'))
-			.filter(() => this.selectList.length > 0)
-			.on(e => this.onMouseUp(e), this, this.toDispose);
-
-		this.toDispose.push(
-			this.selectList.onDidBlur(e => this.onListBlur()),
-			this.selectList.onMouseOver(e => this.selectList.setFocus([e.index])),
-			this.selectList.onFocusChange(e => this.onListFocus(e))
+		const onKeyDown = this._register(new DomEmitter(this.selectDropDownListContainer, 'keydown'));
+		const onSelectDropDownKeyDown = Event.chain(onKeyDown.event, $ =>
+			$.filter(() => this.selectList.length > 0)
+				.map(e => new StandardKeyboardEvent(e))
 		);
 
-		this.selectList.getHTMLElement().setAttribute('aria-label', this.selectBoxOptions.ariaLabel);
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.Enter))(this.onEnter, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.Tab))(this.onEnter, this)); // Tab should behave the same as enter, #79339
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.Escape))(this.onEscape, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.UpArrow))(this.onUpArrow, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.DownArrow))(this.onDownArrow, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.PageDown))(this.onPageDown, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.PageUp))(this.onPageUp, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.Home))(this.onHome, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => e.keyCode === KeyCode.End))(this.onEnd, this));
+		this._register(Event.chain(onSelectDropDownKeyDown, $ => $.filter(e => (e.keyCode >= KeyCode.Digit0 && e.keyCode <= KeyCode.KeyZ) || (e.keyCode >= KeyCode.Semicolon && e.keyCode <= KeyCode.NumpadDivide)))(this.onCharacter, this));
+
+		// SetUp list mouse controller - control navigation, disabled items, focus
+		this._register(dom.addDisposableListener(this.selectList.getHTMLElement(), dom.EventType.POINTER_UP, e => this.onPointerUp(e)));
+
+		this._register(this.selectList.onMouseOver(e => typeof e.index !== 'undefined' && !e.element?.isDisabled && this.selectList.setFocus([e.index])));
+		this._register(this.selectList.onDidChangeFocus(e => this.onListFocus(e)));
+
+		this._register(dom.addDisposableListener(this.selectDropDownContainer, dom.EventType.FOCUS_OUT, e => {
+			if (!this._isVisible || dom.isAncestor(e.relatedTarget as HTMLElement, this.selectDropDownContainer)) {
+				return;
+			}
+			this.onListBlur();
+		}));
+
+		this.selectList.getHTMLElement().setAttribute('aria-label', this.selectBoxOptions.ariaLabel || '');
 		this.selectList.getHTMLElement().setAttribute('aria-expanded', 'true');
 
 		this.styleList();
@@ -798,17 +871,31 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 	// List methods
 
 	// List mouse controller - active exit, select option, fire onDidSelect if change, return focus to parent select
-	private onMouseUp(e: MouseEvent): void {
+	// Also takes in touchend events
+	private onPointerUp(e: PointerEvent): void {
 
-		dom.EventHelper.stop(e);
-
-		// Check our mouse event is on an option (not scrollbar)
-		if (!e.toElement.classList.contains('option-text')) {
+		if (!this.selectList.length) {
 			return;
 		}
 
-		const listRowElement = e.toElement.parentElement;
-		const index = Number(listRowElement.getAttribute('data-index'));
+		dom.EventHelper.stop(e);
+
+		const target = <Element>e.target;
+		if (!target) {
+			return;
+		}
+
+		// Check our mouse event is on an option (not scrollbar)
+		if (target.classList.contains('slider')) {
+			return;
+		}
+
+		const listRowElement = target.closest('.monaco-list-row');
+
+		if (!listRowElement) {
+			return;
+		}
+		const index = this.getOptionIndex(Number(listRowElement.getAttribute('data-index')));
 		const disabled = listRowElement.classList.contains('option-disabled');
 
 		// Ignore mouse selection of disabled options
@@ -816,8 +903,7 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 			this.selected = index;
 			this.select(this.selected);
 
-			this.selectList.setFocus([this.selected]);
-			this.selectList.reveal(this.selectList.getFocus()[0]);
+			this.focusOption(this.selected);
 
 			// Only fire if selection change
 			if (this.selected !== this._currentSelection) {
@@ -826,8 +912,12 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 				this._onDidSelect.fire({
 					index: this.selectElement.selectedIndex,
-					selected: this.options[this.selected]
+					selected: this.options[this.selected].text
+
 				});
+				if (!!this.options[this.selected] && !!this.options[this.selected].text) {
+					this.setTitle(this.options[this.selected].text);
+				}
 			}
 
 			this.hideSelectDropDown(true);
@@ -837,37 +927,30 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 	// List Exit - passive - implicit no selection change, hide drop-down
 	private onListBlur(): void {
 		if (this._sticky) { return; }
-		if (this.selected !== this._currentSelection) {
-			// Reset selected to current if no change
-			this.select(this._currentSelection);
-		}
-
-		this.hideSelectDropDown(false);
+		this.cancelSelectDropDown(false);
 	}
 
 
-	private renderDescriptionMarkdown(text: string): HTMLElement {
+	private renderDescriptionMarkdown(text: string, actionHandler?: MarkdownActionHandler): IRenderedMarkdown {
 		const cleanRenderedMarkdown = (element: Node) => {
 			for (let i = 0; i < element.childNodes.length; i++) {
-				const child = element.childNodes.item(i);
+				const child = <Element>element.childNodes.item(i);
 
-				const tagName = (<Element>child).tagName && (<Element>child).tagName.toLowerCase();
+				const tagName = child.tagName && child.tagName.toLowerCase();
 				if (tagName === 'img') {
-					element.removeChild(child);
+					child.remove();
 				} else {
 					cleanRenderedMarkdown(child);
 				}
 			}
 		};
 
-		const renderedMarkdown = renderMarkdown({ value: text }, {
-			actionHandler: this.selectBoxOptions.markdownActionHandler
-		});
+		const rendered = renderMarkdown({ value: text, supportThemeIcons: true }, { actionHandler });
 
-		renderedMarkdown.classList.add('select-box-description-markdown');
-		cleanRenderedMarkdown(renderedMarkdown);
+		rendered.element.classList.add('select-box-description-markdown');
+		cleanRenderedMarkdown(rendered.element);
 
-		return renderedMarkdown;
+		return rendered;
 	}
 
 	// List Focus Change - passive - update details pane with newly focused element's data
@@ -877,14 +960,46 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 			return;
 		}
 
-		this.selectionDetailsPane.innerText = '';
-		const selectedIndex = e.indexes[0];
-		let description = this.detailsProvider ? this.detailsProvider(selectedIndex) : { details: '', isMarkdown: false };
-		if (description.details) {
-			if (description.isMarkdown) {
-				this.selectionDetailsPane.appendChild(this.renderDescriptionMarkdown(description.details));
+		const listIndex = e.indexes[0];
+		const optionIndex = this.getOptionIndex(listIndex);
+		if (this._hasDetails) {
+			this.updateDetail(optionIndex);
+		}
+		this.showOptionDescriptionHover(listIndex);
+	}
+
+	private showOptionDescriptionHover(listIndex: number): void {
+		if (!this.selectBoxOptions.showOptionDescriptionHovers) {
+			return;
+		}
+		const option = this.options[this.getOptionIndex(listIndex)];
+		const description = option?.description;
+		const target = option ? this.listRenderer.getElement(option) : undefined;
+		this._optionDescriptionHover.value = description && target
+			? getBaseLayerHoverDelegate().showDelayedHover({
+				content: description,
+				target,
+				position: { hoverPosition: HoverPosition.RIGHT },
+			}, { groupId: 'select-box-option-description' })
+			: undefined;
+	}
+
+	private updateDetail(selectedIndex: number): void {
+		// Reset
+		this._selectionDetailsDisposables.clear();
+		this.selectionDetailsPane.textContent = '';
+
+		const option = this.options[selectedIndex];
+		const description = option?.description ?? '';
+		const descriptionIsMarkdown = option?.descriptionIsMarkdown ?? false;
+
+		if (description) {
+			if (descriptionIsMarkdown) {
+				const actionHandler = option.descriptionMarkdownActionHandler;
+				const result = this._selectionDetailsDisposables.add(this.renderDescriptionMarkdown(description, actionHandler));
+				this.selectionDetailsPane.appendChild(result.element);
 			} else {
-				this.selectionDetailsPane.innerText = description.details;
+				this.selectionDetailsPane.textContent = description;
 			}
 			this.selectionDetailsPane.style.display = 'block';
 		} else {
@@ -895,7 +1010,6 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		this._skipLayout = true;
 		this.contextViewProvider.layout();
 		this._skipLayout = false;
-
 	}
 
 	// List keyboard controller
@@ -905,56 +1019,76 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		dom.EventHelper.stop(e);
 
 		// Reset selection to value when opened
-		this.select(this._currentSelection);
-		this.hideSelectDropDown(true);
+		this.cancelSelectDropDown(true);
 	}
 
 	// List exit - active - hide ContextView dropdown, return focus to parent select, fire onDidSelect if change
 	private onEnter(e: StandardKeyboardEvent): void {
 		dom.EventHelper.stop(e);
 
+		// Ignore if current selection is disabled (e.g. separator)
+		if (this.options[this.selected]?.isDisabled) {
+			this.hideSelectDropDown(true);
+			return;
+		}
+
 		// Only fire if selection change
 		if (this.selected !== this._currentSelection) {
 			this._currentSelection = this.selected;
 			this._onDidSelect.fire({
 				index: this.selectElement.selectedIndex,
-				selected: this.options[this.selected]
+				selected: this.options[this.selected].text
 			});
+			if (!!this.options[this.selected] && !!this.options[this.selected].text) {
+				this.setTitle(this.options[this.selected].text);
+			}
 		}
 
 		this.hideSelectDropDown(true);
 	}
 
-	// List navigation - have to handle a disabled option (jump over)
-	private onDownArrow(): void {
+	// List navigation - have to handle disabled options (jump over)
+	private onDownArrow(e: StandardKeyboardEvent): void {
 		if (this.selected < this.options.length - 1) {
-			// Skip disabled options
-			if ((this.selected + 1) === this.disabledOptionIndex && this.options.length > this.selected + 2) {
-				this.selected += 2;
-			} else if ((this.selected + 1) === this.disabledOptionIndex) {
-				return;
-			} else {
-				this.selected++;
+			dom.EventHelper.stop(e, true);
+
+			// Skip over all contiguous disabled options
+			let next = this.selected + 1;
+			while (next < this.options.length && this.options[next].isDisabled) {
+				next++;
 			}
+
+			if (next >= this.options.length) {
+				return;
+			}
+
+			this.selected = next;
+
 			// Set focus/selection - only fire event when closing drop-down or on blur
 			this.select(this.selected);
-			this.selectList.setFocus([this.selected]);
-			this.selectList.reveal(this.selectList.getFocus()[0]);
+			this.focusOption(this.selected);
 		}
 	}
 
-	private onUpArrow(): void {
+	private onUpArrow(e: StandardKeyboardEvent): void {
 		if (this.selected > 0) {
-			// Skip disabled options
-			if ((this.selected - 1) === this.disabledOptionIndex && this.selected > 1) {
-				this.selected -= 2;
-			} else {
-				this.selected--;
+			dom.EventHelper.stop(e, true);
+
+			// Skip over all contiguous disabled options
+			let prev = this.selected - 1;
+			while (prev >= 0 && this.options[prev].isDisabled) {
+				prev--;
 			}
+
+			if (prev < 0) {
+				return;
+			}
+
+			this.selected = prev;
+
 			// Set focus/selection - only fire event when closing drop-down or on blur
 			this.select(this.selected);
-			this.selectList.setFocus([this.selected]);
-			this.selectList.reveal(this.selectList.getFocus()[0]);
+			this.focusOption(this.selected);
 		}
 	}
 
@@ -965,14 +1099,19 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 		// Allow scrolling to settle
 		setTimeout(() => {
-			this.selected = this.selectList.getFocus()[0];
+			let candidate = this.selectList.getFocus()[0];
 
-			// Shift selection down if we land on a disabled option
-			if (this.selected === this.disabledOptionIndex && this.selected < this.options.length - 1) {
-				this.selected++;
-				this.selectList.setFocus([this.selected]);
+			// Shift selection up if we land on a disabled option
+			while (candidate > 0 && this.options[this.getOptionIndex(candidate)].isDisabled) {
+				candidate--;
 			}
-			this.selectList.reveal(this.selected);
+			const optionIndex = this.getOptionIndex(candidate);
+			if (this.options[optionIndex].isDisabled) {
+				return;
+			}
+			this.selected = optionIndex;
+			this.selectList.reveal(candidate);
+			this.selectList.setFocus([candidate]);
 			this.select(this.selected);
 		}, 1);
 	}
@@ -984,14 +1123,19 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 		// Allow scrolling to settle
 		setTimeout(() => {
-			this.selected = this.selectList.getFocus()[0];
+			let candidate = this.selectList.getFocus()[0];
 
-			// Shift selection up if we land on a disabled option
-			if (this.selected === this.disabledOptionIndex && this.selected > 0) {
-				this.selected--;
-				this.selectList.setFocus([this.selected]);
+			// Shift selection down if we land on a disabled option
+			while (candidate < this.selectList.length - 1 && this.options[this.getOptionIndex(candidate)].isDisabled) {
+				candidate++;
 			}
-			this.selectList.reveal(this.selected);
+			const optionIndex = this.getOptionIndex(candidate);
+			if (this.options[optionIndex].isDisabled) {
+				return;
+			}
+			this.selected = optionIndex;
+			this.selectList.reveal(candidate);
+			this.selectList.setFocus([candidate]);
 			this.select(this.selected);
 		}, 1);
 	}
@@ -1002,12 +1146,15 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		if (this.options.length < 2) {
 			return;
 		}
-		this.selected = 0;
-		if (this.selected === this.disabledOptionIndex && this.selected > 1) {
-			this.selected++;
+		let candidate = 0;
+		while (candidate < this.options.length - 1 && this.options[candidate].isDisabled) {
+			candidate++;
 		}
-		this.selectList.setFocus([this.selected]);
-		this.selectList.reveal(this.selected);
+		if (this.options[candidate].isDisabled) {
+			return;
+		}
+		this.selected = candidate;
+		this.focusOption(this.selected);
 		this.select(this.selected);
 	}
 
@@ -1017,12 +1164,15 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 		if (this.options.length < 2) {
 			return;
 		}
-		this.selected = this.options.length - 1;
-		if (this.selected === this.disabledOptionIndex && this.selected > 1) {
-			this.selected--;
+		let candidate = this.options.length - 1;
+		while (candidate > 0 && this.options[candidate].isDisabled) {
+			candidate--;
 		}
-		this.selectList.setFocus([this.selected]);
-		this.selectList.reveal(this.selected);
+		if (this.options[candidate].isDisabled) {
+			return;
+		}
+		this.selected = candidate;
+		this.focusOption(this.selected);
 		this.select(this.selected);
 	}
 
@@ -1033,18 +1183,17 @@ export class SelectBoxList implements ISelectBoxDelegate, IListVirtualDelegate<I
 
 		for (let i = 0; i < this.options.length - 1; i++) {
 			optionIndex = (i + this.selected + 1) % this.options.length;
-			if (this.options[optionIndex].charAt(0).toUpperCase() === ch) {
+			if (this.options[optionIndex].text.charAt(0).toUpperCase() === ch && !this.options[optionIndex].isDisabled) {
 				this.select(optionIndex);
-				this.selectList.setFocus([optionIndex]);
-				this.selectList.reveal(this.selectList.getFocus()[0]);
+				this.focusOption(optionIndex);
 				dom.EventHelper.stop(e);
 				break;
 			}
 		}
 	}
 
-	public dispose(): void {
+	public override dispose(): void {
 		this.hideSelectDropDown(false);
-		this.toDispose = dispose(this.toDispose);
+		super.dispose();
 	}
 }

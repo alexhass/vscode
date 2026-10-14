@@ -3,41 +3,38 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { ipcRenderer, Event } from 'electron';
-import { IContextMenuItem, ISerializableContextMenuItem, CONTEXT_MENU_CLOSE_CHANNEL, CONTEXT_MENU_CHANNEL, IPopupOptions, IContextMenuEvent } from 'vs/base/parts/contextmenu/common/contextmenu';
+import { CONTEXT_MENU_CHANNEL, CONTEXT_MENU_CLOSE_CHANNEL, IContextMenuEvent, IContextMenuItem, IPopupOptions, ISerializableContextMenuItem } from '../common/contextmenu.js';
+import { ipcRenderer } from '../../sandbox/electron-browser/globals.js';
 
 let contextMenuIdPool = 0;
 
-export function popup(items: IContextMenuItem[], options?: IPopupOptions): void {
+export function popup(items: IContextMenuItem[], options?: IPopupOptions, onHide?: () => void): void {
 	const processedItems: IContextMenuItem[] = [];
 
 	const contextMenuId = contextMenuIdPool++;
 	const onClickChannel = `vscode:onContextMenu${contextMenuId}`;
-	const onClickChannelHandler = (_event: Event, itemId: number, context: IContextMenuEvent) => {
+	const onClickChannelHandler = (_event: unknown, ...args: unknown[]) => {
+		const itemId = args[0] as number;
+		const context = args[1] as IContextMenuEvent;
 		const item = processedItems[itemId];
-		if (item.click) {
-			item.click(context);
-		}
+		item?.click?.(context);
 	};
 
 	ipcRenderer.once(onClickChannel, onClickChannelHandler);
-	ipcRenderer.once(CONTEXT_MENU_CLOSE_CHANNEL, (_event: Event, closedContextMenuId: number) => {
+	ipcRenderer.once(CONTEXT_MENU_CLOSE_CHANNEL, (_event: unknown, ...args: unknown[]) => {
+		const closedContextMenuId = args[0] as number;
 		if (closedContextMenuId !== contextMenuId) {
 			return;
 		}
 
-		ipcRenderer.removeListener(onClickChannel, onClickChannelHandler);
-
-		if (options && options.onHide) {
-			options.onHide();
-		}
+		onHide?.();
 	});
 
 	ipcRenderer.send(CONTEXT_MENU_CHANNEL, contextMenuId, items.map(item => createItem(item, processedItems)), onClickChannel, options);
 }
 
 function createItem(item: IContextMenuItem, processedItems: IContextMenuItem[]): ISerializableContextMenuItem {
-	const serializableItem = {
+	const serializableItem: ISerializableContextMenuItem = {
 		id: processedItems.length,
 		label: item.label,
 		type: item.type,
@@ -45,7 +42,7 @@ function createItem(item: IContextMenuItem, processedItems: IContextMenuItem[]):
 		checked: item.checked,
 		enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
 		visible: typeof item.visible === 'boolean' ? item.visible : true
-	} as ISerializableContextMenuItem;
+	};
 
 	processedItems.push(item);
 

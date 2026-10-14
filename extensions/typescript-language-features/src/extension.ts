@@ -3,22 +3,31 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import VsCodeTelemetryReporter from '@vscode/extension-telemetry';
+import * as fs from 'fs';
 import * as vscode from 'vscode';
 import { Api, getExtensionApi } from './api';
-import { registerCommands } from './commands/index';
-import { LanguageConfigurationManager } from './features/languageConfiguration';
-import TypeScriptTaskProviderManager from './features/task';
-import TypeScriptServiceClientHost from './typeScriptServiceClientHost';
-import { flatten } from './utils/arrays';
-import { CommandManager } from './utils/commandManager';
-import * as fileSchemes from './utils/fileSchemes';
-import { standardLanguageDescriptions } from './utils/languageDescription';
-import { lazy, Lazy } from './utils/lazy';
-import LogDirectoryProvider from './utils/logDirectoryProvider';
-import ManagedFileContextManager from './utils/managedFileContext';
-import { PluginManager } from './utils/plugins';
-import * as ProjectStatus from './utils/projectStatus';
-import { Surveyor } from './utils/surveyor';
+import { CommandManager } from './commands/commandManager';
+import { DisableTsgoCommand, tsNativeExtensionIds } from './commands/useTsgo';
+import { registerBaseCommands } from './commands/index';
+import { ElectronServiceConfigurationProvider } from './configuration/configuration.electron';
+import { ExperimentationTelemetryReporter, IExperimentationTelemetryReporter } from './experimentTelemetryReporter';
+import { ExperimentationService } from './experimentationService';
+import { createLazyClientHost, lazilyActivateClient } from './lazyClientHost';
+import { Logger } from './logging/logger';
+import { nodeRequestCancellerFactory } from './tsServer/cancellation.electron';
+import { NodeLogDirectoryProvider } from './tsServer/logDirectoryProvider.electron';
+import { PluginManager } from './tsServer/plugins';
+import { ElectronServiceProcessFactory } from './tsServer/serverProcess.electron';
+import { DiskTypeScriptVersionProvider } from './tsServer/versionProvider.electron';
+import { ActiveJsTsEditorTracker } from './ui/activeJsTsEditorTracker';
+import { suggestNativePreview } from './ui/suggestNativePreview';
+import { onCaseInsensitiveFileSystem } from './utils/fs.electron';
+import { Lazy } from './utils/lazy';
+import { getPackageInfo } from './utils/packageInfo';
+import * as temp from './utils/temp.electron';
+import { conditionalRegistration, requireGlobalUnifiedConfig, requireHasVsCodeExtension } from './languageFeatures/util/dependentRegistration';
+import { DisposableStore } from './utils/dispose';
 
 export function activate(
 	context: vscode.ExtensionContext
@@ -26,90 +35,80 @@ export function activate(
 	const pluginManager = new PluginManager();
 	context.subscriptions.push(pluginManager);
 
-	const commandManager = new CommandManager();
-	context.subscriptions.push(commandManager);
-
 	const onCompletionAccepted = new vscode.EventEmitter<vscode.CompletionItem>();
 	context.subscriptions.push(onCompletionAccepted);
 
-	const lazyClientHost = createLazyClientHost(context, pluginManager, commandManager, item => {
-		onCompletionAccepted.fire(item);
-	});
+	const logDirectoryProvider = new NodeLogDirectoryProvider(context);
+	const versionProvider = new DiskTypeScriptVersionProvider();
 
-	registerCommands(commandManager, lazyClientHost, pluginManager);
-	context.subscriptions.push(new TypeScriptTaskProviderManager(lazyClientHost.map(x => x.serviceClient)));
-	context.subscriptions.push(new LanguageConfigurationManager());
+	let experimentTelemetryReporter: IExperimentationTelemetryReporter | undefined;
+	const packageInfo = getPackageInfo(context);
+	if (packageInfo) {
+		const { name: id, version, aiKey } = packageInfo;
+		const vscTelemetryReporter = new VsCodeTelemetryReporter(aiKey);
+		experimentTelemetryReporter = new ExperimentationTelemetryReporter(vscTelemetryReporter);
+		context.subscriptions.push(experimentTelemetryReporter);
 
-	import('./features/tsconfig').then(module => {
+		const experimentationService = new ExperimentationService(experimentTelemetryReporter, id, version, context.globalState);
+		suggestNativePreview(context, experimentationService, pluginManager);
+	}
+
+	// Register features that work in both TSGO and non-TSGO modes
+	import('./languageFeatures/tsconfig').then(module => {
 		context.subscriptions.push(module.register());
 	});
 
-	const supportedLanguage = flatten([
-		...standardLanguageDescriptions.map(x => x.modeIds),
-		...pluginManager.plugins.map(x => x.languages)
-	]);
-	function didOpenTextDocument(textDocument: vscode.TextDocument): boolean {
-		if (isSupportedDocument(supportedLanguage, textDocument)) {
-			openListener.dispose();
-			// Force activation
-			// tslint:disable-next-line:no-unused-expression
-			void lazyClientHost.value;
+	// Conditionally register features based on whether TSGO is enabled
+	context.subscriptions.push(conditionalRegistration([
+		requireGlobalUnifiedConfig('experimental.useTsgo', { fallbackSection: 'typescript' }),
+		requireHasVsCodeExtension(tsNativeExtensionIds),
+	], () => {
+		// TSGO. Only register a small set of features that don't use TS Server
+		const disposables = new DisposableStore();
 
-			context.subscriptions.push(new ManagedFileContextManager(resource => {
-				return lazyClientHost.value.serviceClient.toPath(resource);
-			}));
-			return true;
-		}
-		return false;
-	}
-	const openListener = vscode.workspace.onDidOpenTextDocument(didOpenTextDocument, undefined, context.subscriptions);
-	for (const textDocument of vscode.workspace.textDocuments) {
-		if (didOpenTextDocument(textDocument)) {
-			break;
-		}
-	}
+		const commandManager = disposables.add(new CommandManager());
+		commandManager.register(new DisableTsgoCommand());
 
-	return getExtensionApi(onCompletionAccepted.event);
-}
+		return disposables;
+	}, () => {
+		// Normal registration path
+		const disposables = new DisposableStore();
 
-function createLazyClientHost(
-	context: vscode.ExtensionContext,
-	pluginManager: PluginManager,
-	commandManager: CommandManager,
-	onCompletionAccepted: (item: vscode.CompletionItem) => void,
-): Lazy<TypeScriptServiceClientHost> {
-	return lazy(() => {
-		const logDirectoryProvider = new LogDirectoryProvider(context);
+		const commandManager = disposables.add(new CommandManager());
+		const activeJsTsEditorTracker = disposables.add(new ActiveJsTsEditorTracker());
 
-		const clientHost = new TypeScriptServiceClientHost(
-			standardLanguageDescriptions,
-			context.workspaceState,
+		const lazyClientHost = createLazyClientHost(context, onCaseInsensitiveFileSystem(), {
 			pluginManager,
 			commandManager,
 			logDirectoryProvider,
-			onCompletionAccepted);
-
-		context.subscriptions.push(clientHost);
-
-		context.subscriptions.push(new Surveyor(context.globalState, clientHost.serviceClient));
-
-		clientHost.serviceClient.onReady(() => {
-			context.subscriptions.push(
-				ProjectStatus.create(
-					clientHost.serviceClient,
-					clientHost.serviceClient.telemetryReporter));
+			cancellerFactory: nodeRequestCancellerFactory,
+			versionProvider,
+			processFactory: new ElectronServiceProcessFactory(),
+			activeJsTsEditorTracker,
+			serviceConfigurationProvider: new ElectronServiceConfigurationProvider(),
+			experimentTelemetryReporter,
+			logger: new Logger(),
+		}, item => {
+			onCompletionAccepted.fire(item);
+		}).map(clientHost => {
+			return disposables.add(clientHost);
 		});
 
-		return clientHost;
-	});
+		// Register features
+		registerBaseCommands(commandManager, lazyClientHost, pluginManager, activeJsTsEditorTracker);
+
+		import('./task/taskProvider').then(module => {
+			disposables.add(module.register(new Lazy(() => lazyClientHost.value.serviceClient)));
+		});
+
+		disposables.add(lazilyActivateClient(lazyClientHost, pluginManager, activeJsTsEditorTracker));
+
+		return disposables;
+	},));
+
+	return getExtensionApi(onCompletionAccepted.event, pluginManager);
 }
 
-function isSupportedDocument(
-	supportedLanguage: string[],
-	document: vscode.TextDocument
-): boolean {
-	if (supportedLanguage.indexOf(document.languageId) < 0) {
-		return false;
-	}
-	return fileSchemes.isSupportedScheme(document.uri.scheme);
+export async function deactivate(): Promise<void> {
+	await fs.promises.rm(temp.instanceTempDir.value, { recursive: true, force: true });
 }

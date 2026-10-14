@@ -3,22 +3,22 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import * as assert from 'assert';
-import * as path from 'path';
-import { getPathFromAmdModule } from 'vs/base/common/amd';
-import { CancellationTokenSource } from 'vs/base/common/cancellation';
-import * as glob from 'vs/base/common/glob';
-import { URI } from 'vs/base/common/uri';
-import { IFolderQuery, ISearchRange, ITextQuery, ITextSearchMatch, QueryType, ITextSearchContext, deserializeSearchError, SearchErrorCode } from 'vs/platform/search/common/search';
-import { LegacyTextSearchService } from 'vs/workbench/services/search/node/legacy/rawLegacyTextSearchService';
-import { ISerializedFileMatch } from 'vs/workbench/services/search/node/search';
-import { TextSearchEngineAdapter } from 'vs/workbench/services/search/node/textSearchAdapter';
+import assert from 'assert';
+import * as fs from 'fs';
+import { tmpdir } from 'os';
+import { CancellationTokenSource } from '../../../../../base/common/cancellation.js';
+import * as glob from '../../../../../base/common/glob.js';
+import { FileAccess } from '../../../../../base/common/network.js';
+import * as path from '../../../../../base/common/path.js';
+import { isWindows } from '../../../../../base/common/platform.js';
+import { URI } from '../../../../../base/common/uri.js';
+import { flakySuite, getRandomTestPath } from '../../../../../base/test/node/testUtils.js';
+import { deserializeSearchError, IFolderQuery, ISearchRange, ISerializedFileMatch, ITextQuery, ITextSearchContext, ITextSearchMatch, QueryType, SearchErrorCode } from '../../common/search.js';
+import { TextSearchCompleteMessageType } from '../../common/searchExtTypes.js';
+import { TextSearchEngineAdapter } from '../../node/textSearchAdapter.js';
+import { createCrossLinkedFolders } from './symlinkLoopFixture.js';
 
-function countAll(matches: ISerializedFileMatch[]): number {
-	return matches.reduce((acc, m) => acc + m.numMatches, 0);
-}
-
-const TEST_FIXTURES = path.normalize(getPathFromAmdModule(require, './fixtures'));
+const TEST_FIXTURES = path.normalize(FileAccess.asFileUri('vs/workbench/services/search/test/node/fixtures').fsPath);
 const EXAMPLES_FIXTURES = path.join(TEST_FIXTURES, 'examples');
 const MORE_FIXTURES = path.join(TEST_FIXTURES, 'more');
 const TEST_ROOT_FOLDER: IFolderQuery = { folder: URI.file(TEST_FIXTURES) };
@@ -31,54 +31,31 @@ const MULTIROOT_QUERIES: IFolderQuery[] = [
 	{ folder: URI.file(MORE_FIXTURES) }
 ];
 
-function doLegacySearchTest(config: ITextQuery, expectedResultCount: number | Function): Promise<void> {
-	const engine = new LegacyTextSearchService();
-
-	let c = 0;
-	return engine.textSearch(config, (result) => {
-		if (result && Array.isArray(result)) {
-			c += countAll(result);
-		}
-	}, null).then(() => {
-		if (typeof expectedResultCount === 'function') {
-			assert(expectedResultCount(c));
-		} else {
-			assert.equal(c, expectedResultCount, 'legacy');
-		}
-	});
-}
-
-function doRipgrepSearchTest(query: ITextQuery, expectedResultCount: number | Function): Promise<ISerializedFileMatch[]> {
-	let engine = new TextSearchEngineAdapter(query);
+function doSearchTest(query: ITextQuery, expectedResultCount: number | Function): Promise<ISerializedFileMatch[]> {
+	const engine = new TextSearchEngineAdapter(query);
 
 	let c = 0;
 	const results: ISerializedFileMatch[] = [];
 	return engine.search(new CancellationTokenSource().token, _results => {
 		if (_results) {
-			c += _results.reduce((acc, cur) => acc + cur.numMatches, 0);
+			c += _results.reduce((acc, cur) => acc + cur.numMatches!, 0);
 			results.push(..._results);
 		}
 	}, () => { }).then(() => {
 		if (typeof expectedResultCount === 'function') {
 			assert(expectedResultCount(c));
 		} else {
-			assert.equal(c, expectedResultCount, `rg ${c} !== ${expectedResultCount}`);
+			assert.strictEqual(c, expectedResultCount, `rg ${c} !== ${expectedResultCount}`);
 		}
 
 		return results;
 	});
 }
 
-function doSearchTest(query: ITextQuery, expectedResultCount: number) {
-	return doLegacySearchTest(query, expectedResultCount)
-		.then(() => doRipgrepSearchTest(query, expectedResultCount));
-}
-
-suite('Search-integration', function () {
-	this.timeout(1000 * 60); // increase timeout for this suite
+flakySuite('TextSearch-integration', function () {
 
 	test('Text: GameOfLife', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'GameOfLife' },
@@ -88,7 +65,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: GameOfLife (RegExp)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'Game.?fL\\w?fe', isRegExp: true }
@@ -97,11 +74,30 @@ suite('Search-integration', function () {
 		return doSearchTest(config, 4);
 	});
 
-	test('Text: GameOfLife (PCRE2 RegExp)', () => {
-		const config = <ITextQuery>{
+	test('Text: GameOfLife (unicode escape sequences)', () => {
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
-			usePCRE2: true,
+			contentPattern: { pattern: 'G\\u{0061}m\\u0065OfLife', isRegExp: true }
+		};
+
+		return doSearchTest(config, 4);
+	});
+
+	test('Text: GameOfLife (PCRE2 lookbehind)', () => {
+		const config: ITextQuery = {
+			type: QueryType.Text,
+			folderQueries: ROOT_FOLDER_QUERY,
+			contentPattern: { pattern: '(?<!a)G\\u{0061}m\\u0065OfLife', isRegExp: true }
+		};
+
+		return doSearchTest(config, 4);
+	});
+
+	test('Text: GameOfLife (PCRE2 RegExp)', () => {
+		const config: ITextQuery = {
+			type: QueryType.Text,
+			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'Life(?!P)', isRegExp: true }
 		};
 
@@ -109,7 +105,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: GameOfLife (RegExp to EOL)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'GameOfLife.*', isRegExp: true }
@@ -119,7 +115,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: GameOfLife (Word Match, Case Sensitive)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'GameOfLife', isWordMatch: true, isCaseSensitive: true }
@@ -129,7 +125,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: GameOfLife (Word Match, Spaces)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: ' GameOfLife ', isWordMatch: true }
@@ -139,7 +135,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: GameOfLife (Word Match, Punctuation and Spaces)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: ', as =', isWordMatch: true }
@@ -149,7 +145,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: Helvetica (UTF 16)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'Helvetica' }
@@ -159,13 +155,13 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: e', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'e' }
 		};
 
-		return doSearchTest(config, 776);
+		return doSearchTest(config, 785);
 	});
 
 	test('Text: e (with excludes)', () => {
@@ -175,7 +171,7 @@ suite('Search-integration', function () {
 			excludePattern: { '**/examples': true }
 		};
 
-		return doSearchTest(config, 394);
+		return doSearchTest(config, 391);
 	});
 
 	test('Text: e (with includes)', () => {
@@ -185,7 +181,7 @@ suite('Search-integration', function () {
 			includePattern: { '**/examples/**': true }
 		};
 
-		return doSearchTest(config, 382);
+		return doSearchTest(config, 394);
 	});
 
 	// TODO
@@ -228,26 +224,23 @@ suite('Search-integration', function () {
 			excludePattern: { '**/examples/small.js': true }
 		};
 
-		return doSearchTest(config, 361);
+		return doSearchTest(config, 371);
 	});
 
 	test('Text: a (capped)', () => {
 		const maxResults = 520;
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'a' },
 			maxResults
 		};
 
-		// (Legacy) search can go over the maxResults because it doesn't trim the results from its worker processes to the exact max size.
-		// But the worst-case scenario should be 2*max-1
-		return doLegacySearchTest(config, count => count < maxResults * 2)
-			.then(() => doRipgrepSearchTest(config, maxResults));
+		return doSearchTest(config, maxResults);
 	});
 
 	test('Text: a (no results)', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'ahsogehtdas' }
@@ -257,7 +250,7 @@ suite('Search-integration', function () {
 	});
 
 	test('Text: -size', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: '-size' }
@@ -284,7 +277,7 @@ suite('Search-integration', function () {
 			excludePattern: makeExpression('**/*.txt')
 		};
 
-		return doSearchTest(config, 382);
+		return doSearchTest(config, 394);
 	});
 
 	test('Multiroot: e with global excludes', () => {
@@ -302,25 +295,29 @@ suite('Search-integration', function () {
 		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: [
-				{ folder: URI.file(EXAMPLES_FIXTURES), excludePattern: makeExpression('**/e*.js') },
+				{
+					folder: URI.file(EXAMPLES_FIXTURES), excludePattern: [{
+						pattern: makeExpression('**/e*.js')
+					}]
+				},
 				{ folder: URI.file(MORE_FIXTURES) }
 			],
 			contentPattern: { pattern: 'e' }
 		};
 
-		return doSearchTest(config, 286);
+		return doSearchTest(config, 298);
 	});
 
 	test('Text: 语', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: '语' }
 		};
 
-		return doRipgrepSearchTest(config, 1).then(results => {
-			const matchRange = (<ITextSearchMatch>results[0].results[0]).ranges;
-			assert.deepEqual(matchRange, [{
+		return doSearchTest(config, 1).then(results => {
+			const matchRange = (<ITextSearchMatch>results[0].results![0]).rangeLocations.map(e => e.source);
+			assert.deepStrictEqual(matchRange, [{
 				startLineNumber: 0,
 				startColumn: 1,
 				endLineNumber: 0,
@@ -330,44 +327,69 @@ suite('Search-integration', function () {
 	});
 
 	test('Multiple matches on line: h\\d,', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'h\\d,', isRegExp: true }
 		};
 
-		return doRipgrepSearchTest(config, 15).then(results => {
-			assert.equal(results.length, 3);
-			assert.equal(results[0].results.length, 1);
-			const match = <ITextSearchMatch>results[0].results[0];
-			assert.equal((<ISearchRange[]>match.ranges).length, 5);
+		return doSearchTest(config, 15).then(results => {
+			assert.strictEqual(results.length, 3);
+			assert.strictEqual(results[0].results!.length, 1);
+			const match = <ITextSearchMatch>results[0].results![0];
+			assert.strictEqual((<ISearchRange[]>match.rangeLocations.map(e => e.source)).length, 5);
 		});
 	});
 
 	test('Search with context matches', () => {
-		const config = <ITextQuery>{
+		const config: ITextQuery = {
 			type: QueryType.Text,
 			folderQueries: ROOT_FOLDER_QUERY,
 			contentPattern: { pattern: 'compiler.typeCheck();' },
-			beforeContext: 1,
-			afterContext: 2
+			surroundingContext: 1,
 		};
 
-		return doRipgrepSearchTest(config, 4).then(results => {
-			assert.equal(results.length, 4);
-			assert.equal((<ITextSearchContext>results[0].results[0]).lineNumber, 25);
-			assert.equal((<ITextSearchContext>results[0].results[0]).text, '        compiler.addUnit(prog,"input.ts");');
-			// assert.equal((<ITextSearchMatch>results[1].results[0]).preview.text, '        compiler.typeCheck();\n'); // See https://github.com/BurntSushi/ripgrep/issues/1095
-			assert.equal((<ITextSearchContext>results[2].results[0]).lineNumber, 27);
-			assert.equal((<ITextSearchContext>results[2].results[0]).text, '        compiler.emit();');
-			assert.equal((<ITextSearchContext>results[3].results[0]).lineNumber, 28);
-			assert.equal((<ITextSearchContext>results[3].results[0]).text, '');
+		return doSearchTest(config, 3).then(results => {
+			assert.strictEqual(results.length, 1);
+			assert.strictEqual(results[0].results!.length, 3);
+			assert.strictEqual((<ITextSearchContext>results[0].results![0]).lineNumber, 24);
+			assert.strictEqual((<ITextSearchContext>results[0].results![0]).text, '        compiler.addUnit(prog,"input.ts");');
+			assert.strictEqual((<ITextSearchContext>results[0].results![2]).lineNumber, 26);
+			assert.strictEqual((<ITextSearchContext>results[0].results![2]).text, '        compiler.emit();');
 		});
+	});
+
+	// Creating symbolic links requires elevated privileges on Windows
+	(isWindows ? test.skip : test)('Text: stops following symbolic links that form too many loops #143060', async () => {
+		const root = getRandomTestPath(tmpdir(), 'vsctests', 'textsearch-symlink-loops');
+		try {
+			const files = await createCrossLinkedFolders(root, 8, 'needle');
+			const engine = new TextSearchEngineAdapter({
+				type: QueryType.Text,
+				folderQueries: [{ folder: URI.file(root) }],
+				contentPattern: { pattern: 'needle' }
+			});
+
+			const paths: string[] = [];
+			const complete = await engine.search(new CancellationTokenSource().token, matches => paths.push(...matches.map(match => match.path!)), () => { });
+
+			assert.deepStrictEqual({
+				hasDuplicates: new Set(paths).size !== paths.length,
+				missingFiles: files.filter(file => !paths.includes(file)),
+				messageTypes: complete.messages.map(message => message.type)
+			}, {
+				hasDuplicates: false,
+				missingFiles: [],
+				messageTypes: [TextSearchCompleteMessageType.Warning]
+			});
+		} finally {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
 	});
 
 	suite('error messages', () => {
 		test('invalid encoding', () => {
-			const config = <ITextQuery>{
+			const config: ITextQuery = {
 				type: QueryType.Text,
 				folderQueries: [
 					{
@@ -378,63 +400,46 @@ suite('Search-integration', function () {
 				contentPattern: { pattern: 'test' },
 			};
 
-			return doRipgrepSearchTest(config, 0).then(() => {
+			return doSearchTest(config, 0).then(() => {
 				throw new Error('expected fail');
 			}, err => {
-				const searchError = deserializeSearchError(err.message);
-				assert.equal(searchError.message, 'Unknown encoding: invalidEncoding');
-				assert.equal(searchError.code, SearchErrorCode.unknownEncoding);
+				const searchError = deserializeSearchError(err);
+				assert.strictEqual(searchError.message, 'Unknown encoding: invalidEncoding');
+				assert.strictEqual(searchError.code, SearchErrorCode.unknownEncoding);
 			});
 		});
 
-		test('invalid regex', () => {
-			const config = <ITextQuery>{
+		test('invalid regex case 1', () => {
+			const config: ITextQuery = {
 				type: QueryType.Text,
 				folderQueries: ROOT_FOLDER_QUERY,
 				contentPattern: { pattern: ')', isRegExp: true },
 			};
 
-			return doRipgrepSearchTest(config, 0).then(() => {
+			return doSearchTest(config, 0).then(() => {
 				throw new Error('expected fail');
 			}, err => {
-				const searchError = deserializeSearchError(err.message);
-				assert.equal(searchError.message, 'Regex parse error');
-				assert.equal(searchError.code, SearchErrorCode.regexParseError);
+				const searchError = deserializeSearchError(err);
+				const regexParseErrorForUnclosedParenthesis = 'Regex parse error: unmatched closing parenthesis';
+				assert.strictEqual(searchError.message, regexParseErrorForUnclosedParenthesis);
+				assert.strictEqual(searchError.code, SearchErrorCode.regexParseError);
 			});
 		});
 
-		test('invalid glob', () => {
-			const config = <ITextQuery>{
+		test('invalid regex case 2', () => {
+			const config: ITextQuery = {
 				type: QueryType.Text,
 				folderQueries: ROOT_FOLDER_QUERY,
-				contentPattern: { pattern: 'foo' },
-				includePattern: {
-					'***': true
-				}
+				contentPattern: { pattern: '(?<!a.*)', isRegExp: true },
 			};
 
-			return doRipgrepSearchTest(config, 0).then(() => {
+			return doSearchTest(config, 0).then(() => {
 				throw new Error('expected fail');
 			}, err => {
-				const searchError = deserializeSearchError(err.message);
-				assert.equal(searchError.message, 'Error parsing glob \'***\': invalid use of **; must be one path component');
-				assert.equal(searchError.code, SearchErrorCode.globParseError);
-			});
-		});
-
-		test('invalid literal', () => {
-			const config = <ITextQuery>{
-				type: QueryType.Text,
-				folderQueries: ROOT_FOLDER_QUERY,
-				contentPattern: { pattern: 'foo\nbar', isRegExp: true }
-			};
-
-			return doRipgrepSearchTest(config, 0).then(() => {
-				throw new Error('expected fail');
-			}, err => {
-				const searchError = deserializeSearchError(err.message);
-				assert.equal(searchError.message, 'The literal \'"\\n"\' is not allowed in a regex');
-				assert.equal(searchError.code, SearchErrorCode.invalidLiteral);
+				const searchError = deserializeSearchError(err);
+				const regexParseErrorForLookAround = 'Regex parse error: length of lookbehind assertion is not limited';
+				assert.strictEqual(searchError.message, regexParseErrorForLookAround);
+				assert.strictEqual(searchError.code, SearchErrorCode.regexParseError);
 			});
 		});
 	});

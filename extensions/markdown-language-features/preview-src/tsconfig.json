@@ -1,12 +1,26 @@
 {
+	"extends": "../../tsconfig.base.json",
 	"compilerOptions": {
+		"rootDir": "..",
 		"outDir": "./dist/",
-		"module": "commonjs",
-		"target": "es6",
 		"jsx": "react",
-		"sourceMap": true,
-		"strict": true,
-		"noImplicitAny": true,
-		"noUnusedLocals": true
+		"esModuleInterop": true,
+		"lib": [
+			"es2024",
+			"DOM",
+			"DOM.Iterable"
+		],
+		"types": [
+			"vscode-webview"
+		],
+		"typeRoots": [
+			"../node_modules/@types"
+		],
+		"skipLibCheck": true
+	},
+	"typeAcquisition": {
+		"include": [
+			"@types/vscode-webview"
+		]
 	}
 }

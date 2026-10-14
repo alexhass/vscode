@@ -3,80 +3,104 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { equals } from 'vs/base/common/arrays';
-import { TimeoutTimer } from 'vs/base/common/async';
-import { CancellationTokenSource } from 'vs/base/common/cancellation';
-import { size } from 'vs/base/common/collections';
-import { onUnexpectedError } from 'vs/base/common/errors';
-import { debounceEvent, Emitter, Event } from 'vs/base/common/event';
-import { dispose, IDisposable } from 'vs/base/common/lifecycle';
-import { isEqual, dirname } from 'vs/base/common/resources';
-import { URI } from 'vs/base/common/uri';
-import { ICodeEditor } from 'vs/editor/browser/editorBrowser';
-import { IPosition } from 'vs/editor/common/core/position';
-import { DocumentSymbolProviderRegistry } from 'vs/editor/common/modes';
-import { OutlineElement, OutlineGroup, OutlineModel, TreeElement } from 'vs/editor/contrib/documentSymbols/outlineModel';
-import { IWorkspaceContextService, IWorkspaceFolder, WorkbenchState } from 'vs/platform/workspace/common/workspace';
-import { Schemas } from 'vs/base/common/network';
-import { IConfigurationService } from 'vs/platform/configuration/common/configuration';
-import { BreadcrumbsConfig } from 'vs/workbench/browser/parts/editor/breadcrumbs';
-import { FileKind } from 'vs/platform/files/common/files';
+import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
+import { onUnexpectedError } from '../../../../base/common/errors.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
+import { DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
+import { Schemas, matchesSomeScheme } from '../../../../base/common/network.js';
+import { dirname, isEqual } from '../../../../base/common/resources.js';
+import { URI } from '../../../../base/common/uri.js';
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
+import { FileKind } from '../../../../platform/files/common/files.js';
+import { ILabelService } from '../../../../platform/label/common/label.js';
+import { IWorkspaceContextService, IWorkspaceFolder, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+import { BreadcrumbsConfig } from './breadcrumbs.js';
+import { IEditorPane } from '../../../common/editor.js';
+import { IOutline, IOutlineService, OutlineTarget } from '../../../services/outline/browser/outline.js';
+import { IWorkspaceFolderLabelService } from '../../../services/workspaces/common/workspaceFolderLabelService.js';
+import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 
 export class FileElement {
 	constructor(
 		readonly uri: URI,
-		readonly kind: FileKind
+		readonly kind: FileKind,
+		readonly label?: string
+	) { }
+
+	equals(other: FileElement): boolean {
+		return isEqual(this.uri, other.uri) && this.label === other.label;
+	}
+}
+
+type FileInfo = { path: FileElement[]; folder?: IWorkspaceFolder; home?: URI };
+
+export class OutlineElement2 {
+	constructor(
+		readonly element: IOutline<unknown> | unknown,
+		readonly outline: IOutline<unknown>
 	) { }
 }
 
-export type BreadcrumbElement = FileElement | OutlineModel | OutlineGroup | OutlineElement;
+export class BreadcrumbsModel {
 
-type FileInfo = { path: FileElement[], folder: IWorkspaceFolder };
-
-export class EditorBreadcrumbsModel {
-
-	private readonly _disposables: IDisposable[] = [];
-	private readonly _fileInfo: FileInfo;
+	private readonly _disposables = new DisposableStore();
+	private _fileInfo: FileInfo;
 
 	private readonly _cfgFilePath: BreadcrumbsConfig<'on' | 'off' | 'last'>;
 	private readonly _cfgSymbolPath: BreadcrumbsConfig<'on' | 'off' | 'last'>;
 
-	private _outlineElements: (OutlineModel | OutlineGroup | OutlineElement)[] = [];
-	private _outlineDisposables: IDisposable[] = [];
+	private readonly _currentOutline = new MutableDisposable<IOutline<unknown>>();
+	private readonly _outlineDisposables = new DisposableStore();
 
-	private _onDidUpdate = new Emitter<this>();
+	private readonly _onDidUpdate = new Emitter<this>();
 	readonly onDidUpdate: Event<this> = this._onDidUpdate.event;
 
 	constructor(
-		private readonly _uri: URI,
-		private readonly _editor: ICodeEditor | undefined,
-		@IWorkspaceContextService workspaceService: IWorkspaceContextService,
+		readonly resource: URI,
+		readonly editor: IEditorPane | undefined,
 		@IConfigurationService configurationService: IConfigurationService,
+		@IWorkspaceContextService private readonly _workspaceService: IWorkspaceContextService,
+		@IWorkspaceFolderLabelService private readonly _workspaceFolderLabelService: IWorkspaceFolderLabelService,
+		@IOutlineService private readonly _outlineService: IOutlineService,
+		@ILabelService private readonly _labelService: ILabelService,
+		@IUriIdentityService private readonly _uriIdentityService: IUriIdentityService,
 	) {
-
 		this._cfgFilePath = BreadcrumbsConfig.FilePath.bindTo(configurationService);
 		this._cfgSymbolPath = BreadcrumbsConfig.SymbolPath.bindTo(configurationService);
 
-		this._disposables.push(this._cfgFilePath.onDidChange(_ => this._onDidUpdate.fire(this)));
-		this._disposables.push(this._cfgSymbolPath.onDidChange(_ => this._onDidUpdate.fire(this)));
+		this._disposables.add(this._cfgFilePath.onDidChange(_ => this._onDidUpdate.fire(this)));
+		this._disposables.add(this._cfgSymbolPath.onDidChange(_ => this._onDidUpdate.fire(this)));
+		this._workspaceService.onDidChangeWorkspaceFolders(this._onDidChangeWorkspaceFolders, this, this._disposables);
+		this._disposables.add(this._labelService.onDidChangeFormatters(e => {
+			if (e.scheme === this.resource.scheme) {
+				this._updateFileInfo();
+			}
+		}));
+		this._fileInfo = this._initFilePathInfo(resource);
 
-		this._fileInfo = EditorBreadcrumbsModel._initFilePathInfo(this._uri, workspaceService);
-		this._bindToEditor();
+		if (editor) {
+			this._bindToEditor(editor);
+			this._disposables.add(_outlineService.onDidChange(() => this._bindToEditor(editor)));
+			this._disposables.add(editor.onDidChangeControl(() => this._bindToEditor(editor)));
+		}
 		this._onDidUpdate.fire(this);
 	}
 
 	dispose(): void {
+		this._disposables.dispose();
 		this._cfgFilePath.dispose();
 		this._cfgSymbolPath.dispose();
-		dispose(this._disposables);
+		this._currentOutline.dispose();
+		this._outlineDisposables.dispose();
+		this._onDidUpdate.dispose();
 	}
 
 	isRelative(): boolean {
-		return Boolean(this._fileInfo.folder);
+		return Boolean(this._fileInfo.folder || this._fileInfo.home);
 	}
 
-	getElements(): ReadonlyArray<BreadcrumbElement> {
-		let result: BreadcrumbElement[] = [];
+	getElements(): ReadonlyArray<FileElement | OutlineElement2> {
+		let result: (FileElement | OutlineElement2)[] = [];
 
 		// file path elements
 		if (this._cfgFilePath.getValue() === 'on') {
@@ -85,144 +109,105 @@ export class EditorBreadcrumbsModel {
 			result = result.concat(this._fileInfo.path.slice(-1));
 		}
 
-		// symbol path elements
-		if (this._cfgSymbolPath.getValue() === 'on') {
-			result = result.concat(this._outlineElements);
-		} else if (this._cfgSymbolPath.getValue() === 'last' && this._outlineElements.length > 0) {
-			result = result.concat(this._outlineElements.slice(-1));
+		if (this._cfgSymbolPath.getValue() === 'off') {
+			return result;
+		}
+
+		if (!this._currentOutline.value) {
+			return result;
+		}
+
+		const breadcrumbsElements = this._currentOutline.value.config.breadcrumbsDataSource.getBreadcrumbElements();
+		for (let i = this._cfgSymbolPath.getValue() === 'last' && breadcrumbsElements.length > 0 ? breadcrumbsElements.length - 1 : 0; i < breadcrumbsElements.length; i++) {
+			result.push(new OutlineElement2(breadcrumbsElements[i].element, this._currentOutline.value));
+		}
+
+		if (breadcrumbsElements.length === 0 && !this._currentOutline.value.isEmpty) {
+			result.push(new OutlineElement2(this._currentOutline.value, this._currentOutline.value));
 		}
 
 		return result;
 	}
 
-	private static _initFilePathInfo(uri: URI, workspaceService: IWorkspaceContextService): FileInfo {
+	private _initFilePathInfo(uri: URI): FileInfo {
 
-		if (uri.scheme === Schemas.untitled) {
+		if (matchesSomeScheme(uri, Schemas.untitled, Schemas.data)) {
 			return {
 				folder: undefined,
 				path: []
 			};
 		}
 
-		let info: FileInfo = {
-			folder: workspaceService.getWorkspaceFolder(uri),
-			path: []
+		const info: FileInfo = {
+			folder: this._workspaceService.getWorkspaceFolder(uri) ?? undefined,
+			path: [],
+			home: this._labelService.getUriHome(uri),
 		};
 
-		while (uri.path !== '/') {
-			if (info.folder && isEqual(info.folder.uri, uri)) {
+		let uriPrefix: URI | null = uri;
+		while (uriPrefix && uriPrefix.path !== '/') {
+			if ((info.folder && isEqual(info.folder.uri, uriPrefix)) || (info.home && this._uriIdentityService.extUri.isEqual(info.home, uriPrefix.with({ query: null, fragment: null })))) {
 				break;
 			}
-			info.path.unshift(new FileElement(uri, info.path.length === 0 ? FileKind.FILE : FileKind.FOLDER));
-			uri = dirname(uri);
+			info.path.unshift(new FileElement(uriPrefix, info.path.length === 0 ? FileKind.FILE : FileKind.FOLDER));
+			const prevPathLength = uriPrefix.path.length;
+			uriPrefix = dirname(uriPrefix);
+			if (uriPrefix.path.length === prevPathLength) {
+				break;
+			}
 		}
 
-		if (info.folder && workspaceService.getWorkbenchState() === WorkbenchState.WORKSPACE) {
-			info.path.unshift(new FileElement(info.folder.uri, FileKind.ROOT_FOLDER));
+		if (info.home) {
+			const separator = this._labelService.getSeparator(info.home.scheme, info.home.authority);
+			const labels = this._labelService.getUriLabel(info.home).split(separator).filter(Boolean);
+			for (let index = labels.length - 1; index >= 0; index--) {
+				info.path.unshift(new FileElement(info.home, index === 0 ? FileKind.ROOT_FOLDER : FileKind.FOLDER, labels[index]));
+			}
+		}
+
+		if (info.folder && this._workspaceService.getWorkbenchState() === WorkbenchState.WORKSPACE) {
+			const folderCount = this._workspaceService.getWorkspace().folders.length;
+			if (folderCount > 1 || isEqual(info.folder.uri, this.resource)) {
+				info.path.unshift(new FileElement(
+					info.folder.uri,
+					FileKind.ROOT_FOLDER,
+					this._workspaceFolderLabelService.getWorkspaceFolderLabel(info.folder)
+				));
+			}
 		}
 		return info;
 	}
 
-	private _bindToEditor(): void {
-		if (!this._editor) {
-			return;
-		}
-		// update as model changes
-		this._disposables.push(DocumentSymbolProviderRegistry.onDidChange(_ => this._updateOutline()));
-		this._disposables.push(this._editor.onDidChangeModel(_ => this._updateOutline()));
-		this._disposables.push(this._editor.onDidChangeModelLanguage(_ => this._updateOutline()));
-		this._disposables.push(debounceEvent(this._editor.onDidChangeModelContent, _ => _, 350)(_ => this._updateOutline(true)));
-		this._updateOutline();
-
-		// stop when editor dies
-		this._disposables.push(this._editor.onDidDispose(() => this._outlineDisposables = dispose(this._outlineDisposables)));
+	private _onDidChangeWorkspaceFolders() {
+		this._updateFileInfo();
 	}
 
-	private _updateOutline(didChangeContent?: boolean): void {
+	private _updateFileInfo(): void {
+		this._fileInfo = this._initFilePathInfo(this.resource);
+		this._onDidUpdate.fire(this);
+	}
 
-		this._outlineDisposables = dispose(this._outlineDisposables);
-		if (!didChangeContent) {
-			this._updateOutlineElements([]);
-		}
+	private _bindToEditor(editor: IEditorPane): void {
+		const newCts = new CancellationTokenSource();
+		this._currentOutline.clear();
+		this._outlineDisposables.clear();
+		this._outlineDisposables.add(toDisposable(() => newCts.dispose(true)));
 
-		const buffer = this._editor.getModel();
-		if (!buffer || !DocumentSymbolProviderRegistry.has(buffer) || !isEqual(buffer.uri, this._uri)) {
-			return;
-		}
-
-		const source = new CancellationTokenSource();
-		const versionIdThen = buffer.getVersionId();
-		const timeout = new TimeoutTimer();
-
-		this._outlineDisposables.push({
-			dispose: () => {
-				source.cancel();
-				source.dispose();
-				timeout.dispose();
+		this._outlineService.createOutline(editor, OutlineTarget.Breadcrumbs, newCts.token).then(outline => {
+			if (newCts.token.isCancellationRequested) {
+				// cancelled: dispose new outline and reset
+				outline?.dispose();
+				outline = undefined;
 			}
-		});
-
-		OutlineModel.create(buffer, source.token).then(model => {
-			if (TreeElement.empty(model)) {
-				// empty -> no outline elements
-				this._updateOutlineElements([]);
-
-			} else {
-				// copy the model
-				model = model.adopt();
-
-				this._updateOutlineElements(this._getOutlineElements(model, this._editor.getPosition()));
-				this._outlineDisposables.push(this._editor.onDidChangeCursorPosition(_ => {
-					timeout.cancelAndSet(() => {
-						if (!buffer.isDisposed() && versionIdThen === buffer.getVersionId() && this._editor.getModel()) {
-							this._updateOutlineElements(this._getOutlineElements(model, this._editor.getPosition()));
-						}
-					}, 150);
-				}));
+			this._currentOutline.value = outline;
+			this._onDidUpdate.fire(this);
+			if (outline) {
+				this._outlineDisposables.add(outline.onDidChange(() => this._onDidUpdate.fire(this)));
 			}
+
 		}).catch(err => {
-			this._updateOutlineElements([]);
+			this._onDidUpdate.fire(this);
 			onUnexpectedError(err);
 		});
-	}
-
-	private _getOutlineElements(model: OutlineModel, position: IPosition): (OutlineModel | OutlineGroup | OutlineElement)[] {
-		if (!model) {
-			return [];
-		}
-		let item: OutlineGroup | OutlineElement = model.getItemEnclosingPosition(position);
-		if (!item) {
-			return [model];
-		}
-		let chain: (OutlineGroup | OutlineElement)[] = [];
-		while (item) {
-			chain.push(item);
-			let parent = item.parent;
-			if (parent instanceof OutlineModel) {
-				break;
-			}
-			if (parent instanceof OutlineGroup && size(parent.parent.children) === 1) {
-				break;
-			}
-			item = parent;
-		}
-		return chain.reverse();
-	}
-
-	private _updateOutlineElements(elements: (OutlineModel | OutlineGroup | OutlineElement)[]): void {
-		if (!equals(elements, this._outlineElements, EditorBreadcrumbsModel._outlineElementEquals)) {
-			this._outlineElements = elements;
-			this._onDidUpdate.fire(this);
-		}
-	}
-
-	private static _outlineElementEquals(a: OutlineModel | OutlineGroup | OutlineElement, b: OutlineModel | OutlineGroup | OutlineElement): boolean {
-		if (a === b) {
-			return true;
-		} else if (!a || !b) {
-			return false;
-		} else {
-			return a.id === b.id;
-		}
 	}
 }

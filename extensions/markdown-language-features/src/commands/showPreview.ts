@@ -4,11 +4,10 @@
  *--------------------------------------------------------------------------------------------*/
 
 import * as vscode from 'vscode';
-
 import { Command } from '../commandManager';
-import { MarkdownPreviewManager } from '../features/previewManager';
+import { DynamicPreviewSettings, MarkdownPreviewManager } from '../preview/previewManager';
 import { TelemetryReporter } from '../telemetryReporter';
-import { PreviewSettings } from '../features/preview';
+
 
 interface ShowPreviewSettings {
 	readonly sideBySide?: boolean;
@@ -38,10 +37,10 @@ async function showPreview(
 		return;
 	}
 
-	const resourceColumn = (vscode.window.activeTextEditor && vscode.window.activeTextEditor.viewColumn) || vscode.ViewColumn.One;
-	webviewManager.preview(resource, {
+	const resourceColumn = vscode.window.activeTextEditor?.viewColumn || vscode.ViewColumn.One;
+	webviewManager.openDynamicPreview(resource, {
 		resourceColumn: resourceColumn,
-		previewColumn: previewSettings.sideBySide ? resourceColumn + 1 : resourceColumn,
+		previewColumn: previewSettings.sideBySide ? vscode.ViewColumn.Beside : resourceColumn,
 		locked: !!previewSettings.locked
 	});
 
@@ -54,16 +53,22 @@ async function showPreview(
 export class ShowPreviewCommand implements Command {
 	public readonly id = 'markdown.showPreview';
 
-	public constructor(
-		private readonly webviewManager: MarkdownPreviewManager,
-		private readonly telemetryReporter: TelemetryReporter
-	) { }
+	readonly #webviewManager: MarkdownPreviewManager;
+	readonly #telemetryReporter: TelemetryReporter;
 
-	public execute(mainUri?: vscode.Uri, allUris?: vscode.Uri[], previewSettings?: PreviewSettings) {
+	public constructor(
+		webviewManager: MarkdownPreviewManager,
+		telemetryReporter: TelemetryReporter
+	) {
+		this.#webviewManager = webviewManager;
+		this.#telemetryReporter = telemetryReporter;
+	}
+
+	public execute(mainUri?: vscode.Uri, allUris?: vscode.Uri[], previewSettings?: DynamicPreviewSettings) {
 		for (const uri of Array.isArray(allUris) ? allUris : [mainUri]) {
-			showPreview(this.webviewManager, this.telemetryReporter, uri, {
+			showPreview(this.#webviewManager, this.#telemetryReporter, uri, {
 				sideBySide: false,
-				locked: previewSettings && previewSettings.locked
+				locked: previewSettings?.locked
 			});
 		}
 	}
@@ -72,15 +77,21 @@ export class ShowPreviewCommand implements Command {
 export class ShowPreviewToSideCommand implements Command {
 	public readonly id = 'markdown.showPreviewToSide';
 
-	public constructor(
-		private readonly webviewManager: MarkdownPreviewManager,
-		private readonly telemetryReporter: TelemetryReporter
-	) { }
+	readonly #webviewManager: MarkdownPreviewManager;
+	readonly #telemetryReporter: TelemetryReporter;
 
-	public execute(uri?: vscode.Uri, previewSettings?: PreviewSettings) {
-		showPreview(this.webviewManager, this.telemetryReporter, uri, {
+	public constructor(
+		webviewManager: MarkdownPreviewManager,
+		telemetryReporter: TelemetryReporter
+	) {
+		this.#webviewManager = webviewManager;
+		this.#telemetryReporter = telemetryReporter;
+	}
+
+	public execute(uri?: vscode.Uri, previewSettings?: DynamicPreviewSettings) {
+		showPreview(this.#webviewManager, this.#telemetryReporter, uri, {
 			sideBySide: true,
-			locked: previewSettings && previewSettings.locked
+			locked: previewSettings?.locked
 		});
 	}
 }
@@ -89,13 +100,19 @@ export class ShowPreviewToSideCommand implements Command {
 export class ShowLockedPreviewToSideCommand implements Command {
 	public readonly id = 'markdown.showLockedPreviewToSide';
 
+	readonly #webviewManager: MarkdownPreviewManager;
+	readonly #telemetryReporter: TelemetryReporter;
+
 	public constructor(
-		private readonly webviewManager: MarkdownPreviewManager,
-		private readonly telemetryReporter: TelemetryReporter
-	) { }
+		webviewManager: MarkdownPreviewManager,
+		telemetryReporter: TelemetryReporter
+	) {
+		this.#webviewManager = webviewManager;
+		this.#telemetryReporter = telemetryReporter;
+	}
 
 	public execute(uri?: vscode.Uri) {
-		showPreview(this.webviewManager, this.telemetryReporter, uri, {
+		showPreview(this.#webviewManager, this.#telemetryReporter, uri, {
 			sideBySide: true,
 			locked: true
 		});

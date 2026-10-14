@@ -5,3 +5,5 @@ src/
 test/
 tsconfig.json
 .gitignore
+package-lock.json
+vscode-json-languageserver-*.tgz

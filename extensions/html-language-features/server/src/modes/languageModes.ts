@@ -3,25 +3,46 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { getLanguageService as getHTMLLanguageService, DocumentContext } from 'vscode-html-languageservice';
+import { getCSSLanguageService } from 'vscode-css-languageservice';
 import {
-	CompletionItem, Location, SignatureHelp, Definition, TextEdit, TextDocument, Diagnostic, DocumentLink, Range,
-	Hover, DocumentHighlight, CompletionList, Position, FormattingOptions, SymbolInformation, FoldingRange
-} from 'vscode-languageserver-types';
-import { ColorInformation, ColorPresentation, Color, WorkspaceFolder } from 'vscode-languageserver';
+	DocumentContext, IHTMLDataProvider, ClientCapabilities as HtmlClientCapabilities, getLanguageService as getHTMLLanguageService, ClientCapabilities, TokenType
+} from 'vscode-html-languageservice';
 
-import { getLanguageModelCache, LanguageModelCache } from '../languageModelCache';
-import { getDocumentRegions, HTMLDocumentRegions } from './embeddedSupport';
-import { getCSSMode } from './cssMode';
-import { getJavaScriptMode } from './javascriptMode';
-import { getHTMLMode } from './htmlMode';
+import {
+	SelectionRange,
+	CompletionItem, CompletionList, Definition, Diagnostic, DocumentHighlight, DocumentLink, FoldingRange, FormattingOptions,
+	Hover, Location, Position, Range, SignatureHelp, SymbolInformation, TextEdit,
+	Color, ColorInformation, ColorPresentation, WorkspaceEdit,
+	WorkspaceFolder
+} from 'vscode-languageserver';
+import { DocumentUri, TextDocument } from 'vscode-languageserver-textdocument';
 
-export { ColorInformation, ColorPresentation, Color };
+import { getLanguageModelCache, LanguageModelCache } from '../languageModelCache.js';
+import { getCSSMode } from './cssMode.js';
+import { getDocumentRegions, HTMLDocumentRegions } from './embeddedSupport.js';
+import { getHTMLMode } from './htmlMode.js';
+import { getJavaScriptMode } from './javascriptMode.js';
+import { FileSystemProvider } from '../requests.js';
+
+export {
+	WorkspaceFolder, CompletionItem, CompletionList, CompletionItemKind, type Definition, Diagnostic, DocumentHighlight, DocumentHighlightKind,
+	DocumentLink, FoldingRange, FoldingRangeKind, FormattingOptions,
+	Hover, Location, Position, Range, type SignatureHelp, SymbolInformation, SymbolKind, TextEdit,
+	Color, ColorInformation, ColorPresentation, WorkspaceEdit,
+	SignatureInformation, ParameterInformation, DiagnosticSeverity,
+	SelectionRange, TextDocumentIdentifier
+} from 'vscode-languageserver';
+
+export type { DocumentContext, LanguageService, HTMLDocument, HTMLFormatConfiguration } from 'vscode-html-languageservice';
+export { ClientCapabilities, TokenType };
+
+export { TextDocument, type DocumentUri } from 'vscode-languageserver-textdocument';
 
 export interface Settings {
-	css?: any;
-	html?: any;
-	javascript?: any;
+	readonly css?: any;
+	readonly html?: any;
+	readonly javascript?: any;
+	readonly 'js/ts'?: any;
 }
 
 export interface Workspace {
@@ -29,28 +50,53 @@ export interface Workspace {
 	readonly folders: WorkspaceFolder[];
 }
 
+export interface SemanticTokenData {
+	start: Position;
+	length: number;
+	typeIdx: number;
+	modifierSet: number;
+}
+
+export type CompletionItemData = {
+	languageId: string;
+	uri: string;
+	offset: number;
+};
+
+export function isCompletionItemData(value: any): value is CompletionItemData {
+	return value && typeof value.languageId === 'string' && typeof value.uri === 'string' && typeof value.offset === 'number';
+}
+
 export interface LanguageMode {
 	getId(): string;
-	doValidation?: (document: TextDocument, settings?: Settings) => Diagnostic[];
-	doComplete?: (document: TextDocument, position: Position, settings?: Settings) => CompletionList;
-	doResolve?: (document: TextDocument, item: CompletionItem) => CompletionItem;
-	doHover?: (document: TextDocument, position: Position) => Hover | null;
-	doSignatureHelp?: (document: TextDocument, position: Position) => SignatureHelp | null;
-	findDocumentHighlight?: (document: TextDocument, position: Position) => DocumentHighlight[];
-	findDocumentSymbols?: (document: TextDocument) => SymbolInformation[];
-	findDocumentLinks?: (document: TextDocument, documentContext: DocumentContext) => DocumentLink[];
-	findDefinition?: (document: TextDocument, position: Position) => Definition | null;
-	findReferences?: (document: TextDocument, position: Position) => Location[];
-	format?: (document: TextDocument, range: Range, options: FormattingOptions, settings?: Settings) => TextEdit[];
-	findDocumentColors?: (document: TextDocument) => ColorInformation[];
-	getColorPresentations?: (document: TextDocument, color: Color, range: Range) => ColorPresentation[];
-	doAutoClose?: (document: TextDocument, position: Position) => string | null;
-	getFoldingRanges?: (document: TextDocument) => FoldingRange[];
+	getSelectionRange?: (document: TextDocument, position: Position) => Promise<SelectionRange>;
+	doValidation?: (document: TextDocument, settings?: Settings) => Promise<Diagnostic[]>;
+	doComplete?: (document: TextDocument, position: Position, documentContext: DocumentContext, settings?: Settings) => Promise<CompletionList>;
+	doResolve?: (document: TextDocument, item: CompletionItem) => Promise<CompletionItem>;
+	doHover?: (document: TextDocument, position: Position, settings?: Settings) => Promise<Hover | null>;
+	doSignatureHelp?: (document: TextDocument, position: Position) => Promise<SignatureHelp | null>;
+	doRename?: (document: TextDocument, position: Position, newName: string) => Promise<WorkspaceEdit | null>;
+	doLinkedEditing?: (document: TextDocument, position: Position) => Promise<Range[] | null>;
+	findDocumentHighlight?: (document: TextDocument, position: Position) => Promise<DocumentHighlight[]>;
+	findDocumentSymbols?: (document: TextDocument) => Promise<SymbolInformation[]>;
+	findDocumentLinks?: (document: TextDocument, documentContext: DocumentContext) => Promise<DocumentLink[]>;
+	findDefinition?: (document: TextDocument, position: Position) => Promise<Definition | null>;
+	findReferences?: (document: TextDocument, position: Position) => Promise<Location[]>;
+	format?: (document: TextDocument, range: Range, options: FormattingOptions, settings?: Settings) => Promise<TextEdit[]>;
+	findDocumentColors?: (document: TextDocument) => Promise<ColorInformation[]>;
+	getColorPresentations?: (document: TextDocument, color: Color, range: Range) => Promise<ColorPresentation[]>;
+	doAutoInsert?: (document: TextDocument, position: Position, kind: 'autoClose' | 'autoQuote') => Promise<string | null>;
+	findMatchingTagPosition?: (document: TextDocument, position: Position) => Promise<Position | null>;
+	getFoldingRanges?: (document: TextDocument) => Promise<FoldingRange[]>;
 	onDocumentRemoved(document: TextDocument): void;
+	getSemanticTokens?(document: TextDocument): Promise<SemanticTokenData[]>;
+	getSemanticTokenLegend?(): { types: string[]; modifiers: string[] };
+	getTextDocumentContent?(uri: DocumentUri): Promise<string | undefined>;
 	dispose(): void;
 }
 
 export interface LanguageModes {
+	updateDataProviders(dataProviders: IHTMLDataProvider[]): void;
 	getModeAtPosition(document: TextDocument, position: Position): LanguageMode | undefined;
 	getModesInRange(document: TextDocument, range: Range): LanguageModeRange[];
 	getAllModes(): LanguageMode[];
@@ -65,33 +111,40 @@ export interface LanguageModeRange extends Range {
 	attributeValue?: boolean;
 }
 
-export function getLanguageModes(supportedLanguages: { [languageId: string]: boolean; }, workspace: Workspace): LanguageModes {
+export const FILE_PROTOCOL = 'html-server';
 
-	var htmlLanguageService = getHTMLLanguageService();
-	let documentRegions = getLanguageModelCache<HTMLDocumentRegions>(10, 60, document => getDocumentRegions(htmlLanguageService, document));
+export function getLanguageModes(supportedLanguages: { [languageId: string]: boolean }, workspace: Workspace, clientCapabilities: HtmlClientCapabilities, requestService: FileSystemProvider): LanguageModes {
+	const htmlLanguageService = getHTMLLanguageService({ clientCapabilities, fileSystemProvider: requestService });
+	const cssLanguageService = getCSSLanguageService({ clientCapabilities, fileSystemProvider: requestService });
+
+	const documentRegions = getLanguageModelCache<HTMLDocumentRegions>(10, 60, document => getDocumentRegions(htmlLanguageService, document));
 
 	let modelCaches: LanguageModelCache<any>[] = [];
 	modelCaches.push(documentRegions);
 
 	let modes = Object.create(null);
-	modes['html'] = getHTMLMode(htmlLanguageService, workspace);
-	if (supportedLanguages['css']) {
-		modes['css'] = getCSSMode(documentRegions, workspace);
+	modes.html = getHTMLMode(htmlLanguageService, workspace);
+	if (supportedLanguages.css) {
+		modes.css = getCSSMode(cssLanguageService, documentRegions, workspace);
 	}
-	if (supportedLanguages['javascript']) {
-		modes['javascript'] = getJavaScriptMode(documentRegions);
+	if (supportedLanguages.javascript) {
+		modes.javascript = getJavaScriptMode(documentRegions, 'javascript', workspace);
+		modes.typescript = getJavaScriptMode(documentRegions, 'typescript', workspace);
 	}
 	return {
+		async updateDataProviders(dataProviders: IHTMLDataProvider[]): Promise<void> {
+			htmlLanguageService.setDataProviders(true, dataProviders);
+		},
 		getModeAtPosition(document: TextDocument, position: Position): LanguageMode | undefined {
-			let languageId = documentRegions.get(document).getLanguageAtPosition(position);
+			const languageId = documentRegions.get(document).getLanguageAtPosition(position);
 			if (languageId) {
 				return modes[languageId];
 			}
-			return void 0;
+			return undefined;
 		},
 		getModesInRange(document: TextDocument, range: Range): LanguageModeRange[] {
-			return documentRegions.get(document).getLanguageRanges(range).map(r => {
-				return <LanguageModeRange>{
+			return documentRegions.get(document).getLanguageRanges(range).map((r): LanguageModeRange => {
+				return {
 					start: r.start,
 					end: r.end,
 					mode: r.languageId && modes[r.languageId],
@@ -100,9 +153,9 @@ export function getLanguageModes(supportedLanguages: { [languageId: string]: boo
 			});
 		},
 		getAllModesInDocument(document: TextDocument): LanguageMode[] {
-			let result = [];
-			for (let languageId of documentRegions.get(document).getLanguagesInDocument()) {
-				let mode = modes[languageId];
+			const result = [];
+			for (const languageId of documentRegions.get(document).getLanguagesInDocument()) {
+				const mode = modes[languageId];
 				if (mode) {
 					result.push(mode);
 				}
@@ -110,9 +163,9 @@ export function getLanguageModes(supportedLanguages: { [languageId: string]: boo
 			return result;
 		},
 		getAllModes(): LanguageMode[] {
-			let result = [];
-			for (let languageId in modes) {
-				let mode = modes[languageId];
+			const result = [];
+			for (const languageId in modes) {
+				const mode = modes[languageId];
 				if (mode) {
 					result.push(mode);
 				}
@@ -124,14 +177,14 @@ export function getLanguageModes(supportedLanguages: { [languageId: string]: boo
 		},
 		onDocumentRemoved(document: TextDocument) {
 			modelCaches.forEach(mc => mc.onDocumentRemoved(document));
-			for (let mode in modes) {
+			for (const mode in modes) {
 				modes[mode].onDocumentRemoved(document);
 			}
 		},
 		dispose(): void {
 			modelCaches.forEach(mc => mc.dispose());
 			modelCaches = [];
-			for (let mode in modes) {
+			for (const mode in modes) {
 				modes[mode].dispose();
 			}
 			modes = {};

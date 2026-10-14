@@ -2,5 +2,7 @@ test/**
 build/**
 out/test/**
 src/**
-tsconfig.json
-OSSREADME.json
+tsconfig*.json
+**/*.tsbuildinfo
+cgmanifest.json
+.vscode
