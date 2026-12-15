@@ -1631,7 +1631,7 @@ suite('Dev Container Agent Host Connector', () => {
 		});
 	});
 
-	test('registers a five-minute Dev Container idle timeout in seconds', () => {
+	test('registers a fifteen-minute Dev Container idle timeout in seconds', () => {
 		assert.deepStrictEqual({
 			type: devContainerIdleTimeoutProperty.type,
 			default: devContainerIdleTimeoutProperty.default,
@@ -1639,7 +1639,7 @@ suite('Dev Container Agent Host Connector', () => {
 			scope: devContainerIdleTimeoutProperty.scope,
 		}, {
 			type: 'integer',
-			default: 300,
+			default: 900,
 			minimum: 0,
 			scope: ConfigurationScope.APPLICATION,
 		});
@@ -1666,7 +1666,7 @@ suite('Dev Container Agent Host Connector', () => {
 			tags: devContainerStateVolumeEnabledProperty.tags,
 			experiment: devContainerStateVolumeEnabledProperty.experiment,
 		}, {
-			default: false,
+			default: true,
 			scope: ConfigurationScope.APPLICATION,
 			tags: ['experimental', 'onExP'],
 			experiment: { mode: 'auto' },

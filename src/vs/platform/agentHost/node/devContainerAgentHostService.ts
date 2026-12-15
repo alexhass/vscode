@@ -9,7 +9,7 @@ import { EventEmitter as NodeEventEmitter } from 'events';
 import { mkdtemp, rm, stat } from 'fs/promises';
 import { Duplex } from 'stream';
 import type WebSocket from 'ws';
-import { raceCancellationError, SequencerByKey } from '../../../base/common/async.js';
+import { raceCancellationError, SequencerByKey, timeout } from '../../../base/common/async.js';
 import { equals } from '../../../base/common/arrays.js';
 import { CancellationToken, CancellationTokenSource } from '../../../base/common/cancellation.js';
 import { CancellationError, getErrorMessage, isCancellationError } from '../../../base/common/errors.js';
@@ -40,10 +40,11 @@ import { devContainerEnvironmentScheme, IDevContainerEnvironmentSource } from '.
 import { DevContainerSample, IDevContainerRepository, devContainerSampleUri, devContainerSamples, getDevContainerSampleFolder } from '../common/devContainerSamples.js';
 import { IRelayMessage } from '../common/relayTransport.js';
 import { getAppNodeModulesUri } from './appNodeModules.js';
+import { findContainerExecutable } from './containerWrapper/appleContainerCli.js';
 import { composeProjectLabel, composeServiceLabel, getDevContainerComposeProjectName } from './devContainerCompose.js';
 import { canEngineShareVolumes, getContainerWrapperEnvironment, getContainerWrapperPath, getWslcErrorCode, isWslcExecutable, toWslcCommand } from './devContainerEngine.js';
 import { hasDevContainerEnvironmentVolume, IPreparedDevContainerEnvironment, prepareDevContainerEnvironment, readDevContainerEnvironmentTestConfiguration, removeDevContainerEnvironment } from './devContainerEnvironments.js';
-import { checked, getDevContainerCliErrorResultMessage, getDevContainerSampleVolumeLabel, IPreparedDevContainerSample, parseDevContainerErrorResult, prepareDevContainerSample } from './devContainerSamples.js';
+import { checked, getDevContainerCliErrorResultMessage, getDevContainerSampleVolumeLabel, ICommandResult, IPreparedDevContainerSample, parseDevContainerErrorResult, prepareDevContainerSample } from './devContainerSamples.js';
 import { IDevContainerSandboxConfiguration, isDevContainerSandboxSupported, parseDevContainerSandboxConfiguration, prepareDevContainerSandboxConfiguration } from './devContainerSandbox.js';
 import { buildCreateDevContainerCacheCommand, buildLinkDevContainerServerCacheCommand, canAddDevContainerServerCacheMount, devContainerServerCacheMount, getDevContainerCliCachePath, getDevContainerServerCachePath } from './devContainerServerCache.js';
 import { DevContainerShell, DevContainerShellExitedError, IDevContainerShellResult } from './devContainerShell.js';
@@ -76,6 +77,15 @@ const devContainerFolderContainerFormat = '[{{json (.Label "devcontainer.local_f
 const DEV_CONTAINER_ENGINE_LOOKUP_TIMEOUT_MS = 10_000;
 /** Docker's and WSLc's errors for a container that does not exist. */
 const missingContainerPattern = /No such container|WSLC_E_CONTAINER_NOT_FOUND/i;
+/** How often and how far apart Docker is checked after launching Docker Desktop, as the Dev Containers extension does. */
+const DOCKER_START_POLLS = 6;
+const DOCKER_START_POLL_INTERVAL_MS = 5_000;
+/**
+ * Docker's errors when its daemon is not running, which launching Docker Desktop may fix, as the Dev Containers extension
+ * matches them, and the missing named pipe of a stopped Docker Desktop on Windows, which Docker's CLI may report without
+ * saying that the daemon is not running.
+ */
+const dockerNotRunningPattern = /cannot connect to the docker daemon|docker daemon is not running|internal server error for api route and version|activate the wsl integration|failed to connect to the docker api|open \/\/\.\/pipe\/[^:]*: the system cannot find the file specified/i;
 
 function getDevContainerShellArgs(workspaceFolder: string | readonly string[]): readonly string[] {
 	return ['exec', ...DEV_CONTAINER_LOG_ARGS, ...typeof workspaceFolder === 'string' ? ['--workspace-folder', workspaceFolder] : workspaceFolder, '/bin/sh'];
@@ -232,6 +242,13 @@ export interface IDevContainerShellExec extends IDisposable {
 	readonly exec: ISshExec;
 }
 
+/** The Docker CLI that the Dev Containers CLI runs for a connection. */
+export interface IDevContainerDockerCli {
+	readonly path: string;
+	/** Apple's `container` CLI, which the Docker CLI wrapper at {@link path} runs. */
+	readonly containerExecutable?: string;
+}
+
 const devContainerUpResultValidator = vObj({
 	outcome: vLiteral('success'),
 	containerId: vString(),
@@ -356,6 +373,8 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 	private _appleContainerExecutable: Promise<string | undefined> | undefined;
 	/** The start of Apple container's services in progress, which all connections wait for, see {@link _startAppleContainerServices}. */
 	private _appleContainerServicesStart: Promise<{ stdout: string; stderr: string; code: number }> | undefined;
+	/** The launch of Docker Desktop in progress, which all connections wait for, see {@link _ensureDockerRunning}. Resolves to Docker's last failure, or `undefined` once Docker runs. */
+	private _dockerStart: Promise<ICommandResult | undefined> | undefined;
 	private _certificatesFile: Promise<string | undefined> | undefined;
 	/** Windows paths of WSL folders by their Linux paths, see {@link _getWslWindowsPath}. */
 	private readonly _wslWindowsPaths = new Map<string, string | undefined>();
@@ -430,9 +449,15 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 					? localize('devContainerAgentHost.appleContainerSandboxUnsupported', "Sandboxing is not supported in Apple containers.\n")
 					: localize('devContainerAgentHost.wslcSandboxUnsupported', "Sandboxing is not supported in WSL containers.\n"));
 			}
-			// A connection that must not start a stopped container has no running container to find while the services are stopped.
-			if (engine === 'appleContainer' && !(hasKey(config, { workspaceFolder: true }) && config.requireRunning)) {
+			if (hasKey(config, { workspaceFolder: true }) && config.requireRunning) {
+				// A connection without user action must not start the engine, and finds no running container while it is stopped.
+				if (!await this._isEngineRunning(engine, tokenSource.token)) {
+					throw tagConnectFailure(new Error(localize('devContainerAgentHost.containerNotRunning', "The Dev Container for '{0}' is not running.", config.name)), 'notRunning');
+				}
+			} else if (engine === 'appleContainer') {
 				await this._startAppleContainerServices(config.connectionId, tokenSource.token);
+			} else if (engine === 'docker') {
+				await this._ensureDockerRunning(config.connectionId, tokenSource.token);
 			}
 			let upResult: IDevContainerUpResult;
 			let workspaceSelector: string | readonly string[];
@@ -1236,13 +1261,13 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 	/** Starts one container shell for all startup commands; each separate Dev Container CLI exec takes seconds to start. */
 	protected async _startShell(connectionId: string, workspaceFolder: string | readonly string[], token: CancellationToken, environmentOverride?: NodeJS.ProcessEnv): Promise<IDevContainerShellExec> {
 		const environment = environmentOverride ?? await this._resolveDevContainerEnvironment();
-		const dockerPath = await this._getDevContainerDockerPath(connectionId);
+		const dockerCli = await this._getDevContainerDockerCli(connectionId);
 		if (token.isCancellationRequested) {
 			throw new CancellationError();
 		}
 		const args = getDevContainerShellArgs(workspaceFolder);
 		this._reportOutput(connectionId, `$ devcontainer ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
-		const shell = new DevContainerShell(this._spawnDevContainer(args, environment, dockerPath), token, text => this._reportOutput(connectionId, text));
+		const shell = new DevContainerShell(this._spawnDevContainer(args, environment, dockerCli), token, text => this._reportOutput(connectionId, text));
 		return { exec: toDevContainerExec(command => shell.run(command)), dispose: () => shell.dispose() };
 	}
 
@@ -1299,15 +1324,15 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 		if (token.isCancellationRequested) {
 			throw new CancellationError();
 		}
-		const [environment, nativeRequire, dockerPath] = await Promise.all([
+		const [environment, nativeRequire, dockerCli] = await Promise.all([
 			environmentOverride ?? this._resolveDevContainerEnvironment(),
 			this._getNativeRequire(),
-			this._getDevContainerDockerPath(connectionId),
+			this._getDevContainerDockerCli(connectionId),
 		]);
 		if (token.isCancellationRequested) {
 			throw new CancellationError();
 		}
-		const child = this._spawnDevContainer(getDevContainerExecArgs(workspaceFolder, command), environment, dockerPath);
+		const child = this._spawnDevContainer(getDevContainerExecArgs(workspaceFolder, command), environment, dockerCli);
 		const cancellationListener = token.onCancellationRequested(() => {
 			if (!child.killed) {
 				child.kill();
@@ -1351,29 +1376,30 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 					: data.toString();
 			this._onDidRelayMessage.fire({ connectionId, data: message });
 		});
-		const close = () => {
+		const close = (source: string) => {
 			if (this._connections.get(connectionId) === relay) {
+				this._logService.info(`${LOG_PREFIX} Relay ${connectionId} closed: ${source}.`);
 				this._connections.deleteAndDispose(connectionId);
 				this._connectionStores.deleteAndDispose(connectionId);
 				this._onDidRelayClose.fire(connectionId);
 				this._onDidCloseConnection.fire(connectionId);
 			}
 		};
-		webSocket.once('close', close);
-		child.once('close', close);
+		webSocket.once('close', (code: number, reason: Buffer | undefined) => close(`the Agent Host WebSocket closed (code ${code}${reason?.length ? `, ${reason.toString()}` : ''})`));
+		child.once('close', (code: number | null, signal: NodeJS.Signals | null) => close(`the relay process exited (${signal ? `signal ${signal}` : `code ${code}`})`));
 		return relay;
 	}
 
 	protected async _runDevContainer(connectionId: string, args: readonly string[], token: CancellationToken, environmentOverride?: NodeJS.ProcessEnv): Promise<{ stdout: string; stderr: string; code: number }> {
 		const environment = environmentOverride ?? await this._resolveDevContainerEnvironment();
-		const dockerPath = await this._getDevContainerDockerPath(connectionId);
+		const dockerCli = await this._getDevContainerDockerCli(connectionId);
 		return new Promise((resolve, reject) => {
 			if (token.isCancellationRequested) {
 				reject(new CancellationError());
 				return;
 			}
 			this._reportOutput(connectionId, `$ devcontainer ${args.map(arg => JSON.stringify(arg)).join(' ')}\n`);
-			const child = this._spawnDevContainer(args, environment, dockerPath);
+			const child = this._spawnDevContainer(args, environment, dockerCli);
 			let stdout = '';
 			let stderr = '';
 			let settled = false;
@@ -1428,6 +1454,16 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 	}
 
 	protected async _sharesClientNetwork(_token: CancellationToken, _engine: DevContainerEngine): Promise<boolean> {
+		return false;
+	}
+
+	/** Whether a connection may launch Docker Desktop when Docker's daemon is not running, see {@link _ensureDockerRunning}. */
+	protected async _canLaunchDocker(_token: CancellationToken): Promise<boolean> {
+		return false;
+	}
+
+	/** Launches Docker Desktop without waiting for Docker, and returns whether it launched. */
+	protected async _launchDockerDesktop(_environment: typeof process.env): Promise<boolean> {
 		return false;
 	}
 
@@ -1879,12 +1915,15 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 			.filter(([, workspace]) => workspace === workspaceKey)
 			.map(([connectionId]) => connectionId);
 		await Promise.all(connectionIds.map(connectionId => this.disconnect(connectionId)));
+		const operationLabel = operation === 'rm' ? 'removal' : 'stop';
+		this._logService.info(`${LOG_PREFIX} Requesting container ${operationLabel} for ${workspaceKey} (container ${containerId}, ${engine}).`);
 		const args = operation === 'rm' ? ['rm', '--force', containerId] : ['stop', containerId];
 		const result = await this._runDocker(args, CancellationToken.None, engine);
 		const missing = missingContainerPattern.test(result.stderr);
 		if (result.code !== 0 && !missing) {
 			throw new Error(localize('devContainerAgentHost.containerLifecycleFailed', "Docker failed to {0} Dev Container '{1}' (exit {2}): {3}", operation === 'rm' ? 'remove' : 'stop', containerId, result.code, result.stderr.trim()));
 		}
+		this._logService.info(`${LOG_PREFIX} Completed container ${operationLabel} for ${workspaceKey} (container ${containerId}${missing ? ', which no longer existed' : ''}).`);
 		if (operation === 'rm' || missing) {
 			this._containers.delete(workspaceKey);
 		}
@@ -1912,7 +1951,7 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 			return command.transformResult(await this._runLocalCommand(executable, command.args, environment, token, cwd));
 		}
 		if (engine === 'appleContainer') {
-			return this._runLocalCommand(executable, args, getContainerWrapperEnvironment(environment), token, cwd);
+			return this._runLocalCommand(executable, args, getContainerWrapperEnvironment(environment, await this._resolveEngineExecutable(engine) ?? 'container'), token, cwd);
 		}
 		return this._runLocalCommand(executable, args, environment, token, cwd);
 	}
@@ -1947,22 +1986,36 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 
 	/**
 	 * Resolves an engine's CLI from the shell environment. Only Windows hosts resolve WSLc, a Windows CLI that hosts in WSL
-	 * could not pass their Linux paths to, and only macOS hosts resolve Apple's `container` CLI.
+	 * could not pass their Linux paths to, and only macOS hosts resolve Apple's `container` CLI. A missing Apple CLI is
+	 * looked up again next time, so that installing it, e.g. with the Install Apple Container command, needs no restart.
 	 */
 	protected _resolveEngineExecutable(engine: DevContainerEngine): Promise<string | undefined> {
 		if (engine === 'docker') {
 			return this._resolveDockerExecutable();
 		}
 		if (engine === 'appleContainer') {
-			this._appleContainerExecutable ??= process.platform === 'darwin'
-				? this._resolveShellEnvironment().then(environment => findExecutable('container', undefined, undefined, environment))
-				: Promise.resolve(undefined);
+			if (process.platform !== 'darwin') {
+				return Promise.resolve(undefined);
+			}
+			this._appleContainerExecutable ??= this._lookUpAppleContainerExecutable();
 			return this._appleContainerExecutable;
 		}
 		this._wslcExecutable ??= process.platform === 'win32'
 			? this._resolveShellEnvironment().then(environment => findExecutable('wslc', undefined, undefined, environment))
 			: Promise.resolve(undefined);
 		return this._wslcExecutable;
+	}
+
+	/**
+	 * Found as the wrapper finds it, also at the path of its environment variable, and passed to the wrapper, see
+	 * `getContainerWrapperEnvironment`, so the services start and all commands run with the same CLI.
+	 */
+	private async _lookUpAppleContainerExecutable(): Promise<string | undefined> {
+		const executable = await findContainerExecutable(await this._resolveShellEnvironment());
+		if (!executable) {
+			this._appleContainerExecutable = undefined;
+		}
+		return executable;
 	}
 
 	/**
@@ -1979,8 +2032,7 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 		// `system start` makes Apple's API available, which `system status` checks, before it installs the kernel, so a
 		// connection waits for a start in progress, also one that began while it checked the status.
 		if (!this._appleContainerServicesStart) {
-			const status = await this._runLocalCommand(executable, ['system', 'status'], environment, token);
-			if (status.code === 0 && !this._appleContainerServicesStart) {
+			if (await this._isAppleContainerRunning(executable, token) && !this._appleContainerServicesStart) {
 				return;
 			}
 		}
@@ -2003,22 +2055,143 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 		}
 	}
 
+	private async _isAppleContainerRunning(executable: string, token: CancellationToken): Promise<boolean> {
+		const status = await this._runLocalCommand(executable, ['system', 'status'], await this._resolveShellEnvironment(), token);
+		return status.code === 0;
+	}
+
+	/** Whether an engine runs, without starting it, so that its containers can be listed. */
+	private async _isEngineRunning(engine: DevContainerEngine, token: CancellationToken): Promise<boolean> {
+		if (engine === 'docker') {
+			return !await this._checkDocker(token);
+		}
+		if (engine === 'appleContainer') {
+			const executable = await this._resolveEngineExecutable(engine);
+			// Without Apple's CLI, running a Docker command reports that Apple container is not available.
+			return !executable || await this._isAppleContainerRunning(executable, token);
+		}
+		return true;
+	}
+
+	/**
+	 * Checks that Docker runs with `docker version`, as the Dev Containers extension does. Returns Docker's failure, or
+	 * `undefined` if Docker runs, or if the check could not run or did not answer in time, which leaves it to the
+	 * commands that need Docker to report a failure.
+	 */
+	private async _checkDocker(token: CancellationToken): Promise<ICommandResult | undefined> {
+		const tokenSource = new CancellationTokenSource(token);
+		const timer = setTimeout(() => tokenSource.cancel(), DEV_CONTAINER_ENGINE_LOOKUP_TIMEOUT_MS);
+		try {
+			const result = await this._runDocker(['version'], tokenSource.token);
+			// As in the Dev Containers extension, a connection error in the output fails the check too.
+			return result.code !== 0 || /cannot connect/i.test(result.stdout) ? result : undefined;
+		} catch (error) {
+			if (token.isCancellationRequested || getConnectFailureCause(error) === 'engineUnavailable') {
+				throw error;
+			}
+			this._logService.warn(`${LOG_PREFIX} Cannot check whether Docker runs`, error);
+			return undefined;
+		} finally {
+			clearTimeout(timer);
+			tokenSource.dispose();
+		}
+	}
+
+	/**
+	 * Checks that Docker runs, so that a connection fails with the Dev Containers extension's message rather than the first
+	 * command that needs Docker. If Docker's daemon is not running and Docker Desktop may be launched, see
+	 * {@link _canLaunchDocker}, launches it and waits for Docker as the extension does.
+	 */
+	private async _ensureDockerRunning(connectionId: string, token: CancellationToken): Promise<void> {
+		// A connection waits for a launch in progress, also one that began while it checked Docker.
+		if (!this._dockerStart) {
+			const failure = await this._checkDocker(token);
+			if (!failure) {
+				return;
+			}
+			if (!this._dockerStart && (!dockerNotRunningPattern.test(failure.stdout + failure.stderr) || !await this._canLaunchDocker(token))) {
+				throw this._getDockerFailure(connectionId, failure);
+			}
+			// A connection cancelled while checking whether Docker Desktop may be launched does not launch it.
+			if (token.isCancellationRequested) {
+				throw new CancellationError();
+			}
+			if (!this._dockerStart) {
+				// Not cancelled with the connection, since other connections wait for it.
+				const start = this._launchDocker(failure);
+				this._dockerStart = start;
+				const done = () => {
+					if (this._dockerStart === start) {
+						this._dockerStart = undefined;
+					}
+				};
+				start.then(done, done);
+			}
+		}
+		this._reportOutput(connectionId, localize('devContainerAgentHost.dockerStarting', "Starting Docker...\n"));
+		const failure = await raceCancellationError(this._dockerStart, token);
+		if (failure) {
+			throw this._getDockerFailure(connectionId, failure);
+		}
+	}
+
+	/** Launches Docker Desktop and checks Docker until it runs. Returns Docker's last failure, or `undefined` once it runs. */
+	private async _launchDocker(failure: ICommandResult): Promise<ICommandResult | undefined> {
+		try {
+			if (!await this._launchDockerDesktop(await this._resolveShellEnvironment())) {
+				return failure;
+			}
+		} catch (error) {
+			this._logService.warn(`${LOG_PREFIX} Cannot launch Docker Desktop`, error);
+			return failure;
+		}
+		for (let poll = 0; poll < DOCKER_START_POLLS; poll++) {
+			await timeout(DOCKER_START_POLL_INTERVAL_MS);
+			const result = await this._checkDocker(CancellationToken.None);
+			if (!result) {
+				return undefined;
+			}
+			failure = result;
+			if (!dockerNotRunningPattern.test(failure.stdout + failure.stderr)) {
+				break;
+			}
+		}
+		return failure;
+	}
+
+	/** Reports Docker's failure and returns the error with the Dev Containers extension's message for it. */
+	private _getDockerFailure(connectionId: string, failure: ICommandResult): Error {
+		this._reportOutput(connectionId, failure.stdout + failure.stderr);
+		const output = (failure.stderr || failure.stdout).toLowerCase();
+		const message = !output.includes('permission denied')
+			? localize('devContainerAgentHost.dockerNotRunning', "Docker returned an error. Make sure the Docker daemon is running.")
+			: output.includes('ssh')
+				? localize('devContainerAgentHost.dockerSshPermissionDenied', "Cannot connect to Docker daemon using 'ssh'. Make sure public/private keys are set up for connecting without keyboard interaction.")
+				: localize('devContainerAgentHost.dockerPermissionDenied', "Current user does not have permission to run 'docker'. Try adding the user to the 'docker' group.");
+		return tagConnectFailure(new Error(message), 'daemon');
+	}
+
 	/** The Docker CLI that the Dev Containers CLI runs for a connection, see {@link _spawnDevContainer}. */
-	protected async _getDevContainerDockerPath(connectionId: string): Promise<string> {
+	protected async _getDevContainerDockerCli(connectionId: string): Promise<IDevContainerDockerCli> {
 		const engine = this._getConnectionEngine(connectionId);
-		return engine === 'docker' ? this._getDockerPath() : this._getEngineExecutable(engine);
+		if (engine === 'docker') {
+			return { path: this._getDockerPath() };
+		}
+		const path = await this._getEngineExecutable(engine);
+		return engine === 'appleContainer' ? { path, containerExecutable: await this._resolveEngineExecutable(engine) } : { path };
 	}
 
 	protected _spawnDevContainer(
 		args: readonly string[],
 		environment: NodeJS.ProcessEnv,
-		dockerPath = this._getDockerPath(),
+		dockerCli: IDevContainerDockerCli = { path: this._getDockerPath() },
 	): ChildProcessWithoutNullStreams {
-		const dockerArgs = dockerPath !== 'docker' ? ['--docker-path', dockerPath] : [];
+		const dockerArgs = dockerCli.path !== 'docker' ? ['--docker-path', dockerCli.path] : [];
 		const spawnEnvironment = this._getDevContainerSpawnEnvironment(environment);
 		return spawn(process.execPath, [getDevContainerCliPath(), args[0], ...dockerArgs, ...args.slice(1)], {
 			stdio: ['pipe', 'pipe', 'pipe'],
-			env: dockerPath === getContainerWrapperPath() ? getContainerWrapperEnvironment(spawnEnvironment) : spawnEnvironment,
+			// The wrapper runs the Apple CLI that the host found, see `_resolveEngineExecutable`.
+			env: dockerCli.containerExecutable ? getContainerWrapperEnvironment(spawnEnvironment, dockerCli.containerExecutable) : spawnEnvironment,
 		});
 	}
 
@@ -2063,6 +2236,17 @@ export abstract class DevContainerAgentHostService extends Disposable implements
 		}
 		super.dispose();
 	}
+}
+
+/** Docker Desktop's app on macOS and executable on Windows, which the Dev Containers extension launches. */
+function getDockerDesktopPath(): string | undefined {
+	if (process.platform === 'darwin') {
+		return '/Applications/Docker.app';
+	}
+	if (process.platform === 'win32') {
+		return join(process.env.ProgramW6432 || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe');
+	}
+	return undefined;
 }
 
 /** Shared-process adapter that preserves the desktop's shell and certificate settings. */
@@ -2133,6 +2317,52 @@ export class DevContainerAgentHostMainService extends DevContainerAgentHostServi
 			this._mainLogService.warn(`${LOG_PREFIX} Cannot determine whether Docker is local; treating it as remote`, getErrorMessage(error));
 			return false;
 		}
+	}
+
+	/** As the Dev Containers extension does unless `dev.containers.optimisticallyLaunchDocker` is off, for a Docker on this computer. */
+	protected override async _canLaunchDocker(token: CancellationToken): Promise<boolean> {
+		await this._configurationService.reloadConfiguration();
+		return this._configurationService.getValue<boolean>('dev.containers.optimisticallyLaunchDocker') !== false
+			&& await this._isDockerDesktopInstalled()
+			&& await this._sharesClientNetwork(token, 'docker');
+	}
+
+	/** Whether Docker Desktop is installed where the Dev Containers extension launches it from. */
+	protected async _isDockerDesktopInstalled(): Promise<boolean> {
+		const path = getDockerDesktopPath();
+		if (!path) {
+			return false;
+		}
+		try {
+			const stats = await stat(path);
+			return process.platform === 'darwin' ? stats.isDirectory() : stats.isFile();
+		} catch {
+			return false;
+		}
+	}
+
+	protected override async _launchDockerDesktop(environment: typeof process.env): Promise<boolean> {
+		const path = getDockerDesktopPath();
+		if (!path) {
+			return false;
+		}
+		// Docker Desktop is an Electron app, which would run as Node with the variable that may run this process as Node.
+		const launchEnvironment = { ...environment };
+		delete launchEnvironment.ELECTRON_RUN_AS_NODE;
+		if (process.platform === 'darwin') {
+			return (await this._runLocalCommand('open', ['-g', '-a', 'Docker'], launchEnvironment, CancellationToken.None)).code === 0;
+		}
+		return new Promise<boolean>(resolve => {
+			const child = spawn(path, [], { env: launchEnvironment, detached: true, stdio: 'ignore' });
+			child.once('spawn', () => {
+				child.unref();
+				resolve(true);
+			});
+			child.once('error', error => {
+				this._mainLogService.warn(`${LOG_PREFIX} Cannot launch Docker Desktop`, getErrorMessage(error));
+				resolve(false);
+			});
+		});
 	}
 }
 

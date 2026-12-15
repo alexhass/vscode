@@ -40,9 +40,9 @@ import { AgentHostArtifactIntegrationsCapabilityMetaKey, AgentHostArtifactNotice
 import type { ArtifactIntegrationRequest, ArtifactIntegrationResponse, ArtifactIntegrationUpdate } from '../../artifactIntegrations/common/artifactIntegrationProtocol.js';
 import type { ArtifactIntegrationDescriptor } from '../../artifactIntegrations/common/artifactIntegration.js';
 import { AgentHostCopilotExtensionsCapabilityMetaKey } from './meta/agentHostCopilotExtensionsMeta.js';
-import type { IAgentHostCustomizationManagementCommandMap } from './agentHostCustomizationManagement.js';
+import { SetSessionMcpServerEnabledMethod, type IAgentHostCustomizationManagementCommandMap, type setSessionMcpServerEnabledParamsValidator } from './agentHostCustomizationManagement.js';
 import type { IAgentHostCatalogManagementCommandMap } from './agentHostCatalogManagement.js';
-import { AgentHostPluginManagementCapability } from './meta/agentHostCustomizationManagementMeta.js';
+import { AgentHostPluginManagementCapability, AgentHostSessionMcpEnablementCapability } from './meta/agentHostCustomizationManagementMeta.js';
 import { AgentHostGitHubEnvironmentCapabilityMetaKey, type IAgentHostGitHubEnvironmentStatus } from './meta/agentHostGitHubEnvironmentMeta.js';
 import { AgentHostDevTunnelCapabilityMetaKey, type IAgentHostDevTunnel, type IAgentHostDevTunnelStatus } from './meta/agentHostDevTunnelMeta.js';
 import { AgentHostBuildMetaKey, AgentHostUpgradeMethodCapabilityMetaKey, type IAgentHostBuild } from './meta/agentHostUpgradeMeta.js';
@@ -192,6 +192,13 @@ export const ShareDevTunnelExtensionMethod = 'vscode/shareDevTunnel';
 /** Stops a Dev Tunnel shared with {@link ShareDevTunnelExtensionMethod}; the GitHub environment stays shared. */
 export const StopDevTunnelExtensionMethod = 'vscode/stopDevTunnel';
 /**
+ * Asks the user of the host's application to sign in to Dev Tunnels with the environment's GitHub account, after
+ * {@link ShareDevTunnelExtensionMethod} failed because the host has no usable sign-in and the error's data set
+ * `canRequestSignIn`. Resolves once a window of the host's application shows the request, without waiting for the
+ * user. Gated like {@link ShareDevTunnelExtensionMethod}.
+ */
+export const RequestDevTunnelSignInExtensionMethod = 'vscode/requestDevTunnelSignIn';
+/**
  * Host → client: the Dev Tunnel the host is shared through next to its GitHub environment changed. Params are an
  * `IAgentHostDevTunnelStatus`.
  */
@@ -224,6 +231,12 @@ export const ListAgentExtensionsExtensionMethod = 'vscode/listAgentExtensions';
 export const SetAgentExtensionEnabledExtensionMethod = 'vscode/setAgentExtensionEnabled';
 export const AgentHostChatStateFileCapabilityMetaKey = 'vscode.getAgentHostSessionStateFile.chat';
 const AgentHostDetachedWorktreeCapabilityMetaKey = 'vscode.detachedWorktrees';
+/**
+ * Declares that the host starts a draft from a pull request picked after it was created: it takes the pull request's
+ * URL with the draft's first request, and its Checkout changeset operation checks out the head branch of a pull request
+ * given in its request metadata.
+ */
+const AgentHostPullRequestCheckoutCapabilityMetaKey = 'vscode.checkoutPullRequest';
 
 /** Namespaced VS Code implementation capabilities carried alongside standardized AHP initialize capabilities. */
 export interface IAgentHostExtensionInitializeResultMeta extends Record<string, unknown> {
@@ -237,6 +250,7 @@ export interface IAgentHostExtensionInitializeResultMeta extends Record<string, 
 	readonly [AgentHostNativeImplementationMetaKey]?: true;
 	readonly [AgentHostChatStateFileCapabilityMetaKey]?: true;
 	readonly [AgentHostDetachedWorktreeCapabilityMetaKey]?: true;
+	readonly [AgentHostPullRequestCheckoutCapabilityMetaKey]?: true;
 	/** Present when `createChat` honors a requested chat workspace (folder, worktree or scratch folder). */
 	readonly [AgentHostCreateChatWorkspaceCapabilityMetaKey]?: true;
 	/** Present when side chats can retain their origin without inheriting source context. */
@@ -263,6 +277,7 @@ export interface IAgentHostExtensionInitializeResultMeta extends Record<string, 
 	readonly [AgentHostClientForwardingCapabilityMetaKey]?: true;
 	readonly [AgentHostCopilotExtensionsCapabilityMetaKey]?: true;
 	readonly [AgentHostPluginManagementCapability]?: true;
+	readonly [AgentHostSessionMcpEnablementCapability]?: true;
 	/** Present when this direct client may register the host as a GitHub environment; the host's current status. */
 	readonly [AgentHostGitHubEnvironmentCapabilityMetaKey]?: IAgentHostGitHubEnvironmentStatus;
 	/** Present when this relay client may ask the host to also share itself through a Dev Tunnel; the host's current status. */
@@ -296,6 +311,7 @@ export function getAgentHostExtensionInitializeResultMeta(artifactRemoval = true
 		[AgentHostNativeImplementationMetaKey]: true,
 		[AgentHostChatStateFileCapabilityMetaKey]: true,
 		[AgentHostDetachedWorktreeCapabilityMetaKey]: true,
+		[AgentHostPullRequestCheckoutCapabilityMetaKey]: true,
 		[AgentHostCreateChatWorkspaceCapabilityMetaKey]: true,
 		[AgentHostSideChatWithoutContextMetaKey]: true,
 		[AgentHostCreateSessionImportCapabilityMetaKey]: true,
@@ -326,6 +342,15 @@ export function supportsAgentHostChatStateFile(result: IAgentHostExtensionInitia
 export function supportsAgentHostDetachedWorktrees(result: IAgentHostExtensionInitializeResult | undefined): boolean {
 	const meta = result?._meta;
 	return meta?.[AgentHostDetachedWorktreeCapabilityMetaKey] === true;
+}
+
+/**
+ * Whether the host starts a draft from a pull request picked after it was created, taking the pull request with the
+ * draft's first request, and checks one out with its Checkout changeset operation.
+ */
+export function supportsAgentHostPullRequestCheckout(result: IAgentHostExtensionInitializeResult | undefined): boolean {
+	const meta = result?._meta;
+	return meta?.[AgentHostPullRequestCheckoutCapabilityMetaKey] === true;
 }
 
 /** Whether the host honors a workspace requested for a new peer chat on `createChat`. */
@@ -442,6 +467,7 @@ export interface IAgentHostGitHubEnvironmentRegistration {
 }
 
 export interface IAgentHostExtensionCommandMap extends IAgentHostCustomizationManagementCommandMap, IAgentHostCatalogManagementCommandMap {
+	[SetSessionMcpServerEnabledMethod]: { params: ValidatorType<typeof setSessionMcpServerEnabledParamsValidator>; result: void };
 	[ListManagedWorktreesExtensionMethod]: {
 		params: ValidatorType<typeof listManagedWorktreesParamsValidator>;
 		result: IAgentHostManagedWorktree[];
@@ -477,6 +503,7 @@ export interface IAgentHostExtensionCommandMap extends IAgentHostCustomizationMa
 	};
 	[ShareDevTunnelExtensionMethod]: { params: Record<string, never>; result: IAgentHostDevTunnel };
 	[StopDevTunnelExtensionMethod]: { params: Record<string, never>; result: void };
+	[RequestDevTunnelSignInExtensionMethod]: { params: Record<string, never>; result: void };
 	[InstallSandboxCertificateExtensionMethod]: { params: ValidatorType<typeof sandboxCertificateParamsValidator>; result: void };
 	[RotateSandboxCertificateExtensionMethod]: { params: ValidatorType<typeof sandboxCertificateParamsValidator>; result: void };
 	[RemoveSandboxCertificateExtensionMethod]: { params: ValidatorType<typeof sandboxCertificateParamsValidator>; result: void };
